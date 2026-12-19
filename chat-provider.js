@@ -20,6 +20,8 @@ import { createHash } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { openAcpChatSession } from './acp-client.js';
+import { notifyAcpTurnStarted, notifyAcpTurnSettled } from './mirror-events.js';
+import { runOpenCodeOriginalTurn } from './opencode-execution.js';
 
 const CONTEXT_WINDOW = 200_000;
 const DEFAULT_MODEL = 'default';
@@ -66,6 +68,18 @@ function messageContentText(message) {
     if (block && block.type === 'text' && typeof block.text === 'string') parts.push(block.text);
   }
   return parts.join('');
+}
+
+/**
+ * DSH appends runtime context (time, PTC environment, skill catalogue, mode
+ * notices) as role:"user" messages with a non-user source.kind. ACP owns the
+ * actual conversation, so only real user input is sent to OpenCode. Messages
+ * without a source are accepted for compatibility with minimal test inputs.
+ */
+function isGenuineUserMessage(message) {
+  if (!message || message.role !== 'user') return false;
+  const kind = message.source && typeof message.source === 'object' ? message.source.kind : undefined;
+  return kind === undefined || kind === 'user';
 }
 
 function messageKey(message) {
@@ -511,6 +525,51 @@ class AcpChatConnection {
     this.resumed = session.resumed === true;
     this.resumeMethod = session.resumeMethod ?? null;
     this.configOptionsKnown = Array.isArray(session.created?.configOptions);
+    // Existing OpenCode sessions may reference an agent/mode that has since
+    // been removed from the installation. ACP load/resume then reports the
+    // stale currentValue while options only contain valid modes. Repair it
+    // once, before any prompt, or every turn fails with "Agent not found".
+    const modeOptions = Array.isArray(session.created?.configOptions)
+      ? session.created.configOptions.filter((entry) => entry && entry.type === 'select' && (entry.id === 'mode' || entry.category === 'mode'))
+      : [];
+    for (const modeOption of modeOptions) {
+      const advertised = Array.isArray(modeOption.options)
+        ? modeOption.options.map((entry) => entry && typeof entry.value === 'string' ? entry.value : '').filter(Boolean)
+        : [];
+      if (advertised.length === 0 || advertised.includes(modeOption.currentValue)) continue;
+      const fallback = advertised.includes('build') ? 'build' : advertised[0];
+      try {
+        await session.applyConfigOption(modeOption.id, fallback);
+        modeOption.currentValue = fallback;
+        this.appliedConfig.set(modeOption.id, fallback);
+        this.manager.logger?.warn?.(`[opencode-native] session ${session.sessionId}: stale mode "${modeOption.currentValue}" reset to "${fallback}"`);
+      } catch (error) {
+        this.manager.logger?.warn?.(`[opencode-native] session ${session.sessionId}: could not reset stale mode: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    // Retired model aliases are another common stale-session field. ACP lists
+    // the currently valid ids; repair an invalid persisted currentValue before
+    // prompting, otherwise OpenCode fails every turn with "Model unavailable".
+    const modelSelect = Array.isArray(session.created?.configOptions)
+      ? session.created.configOptions.find((entry) => entry && entry.type === 'select' && (entry.category === 'model' || entry.id === 'model'))
+      : null;
+    if (modelSelect) {
+      const candidate = modelOptionOf([modelSelect]);
+      const validIds = candidate ? candidate.models.map((entry) => entry.id) : [];
+      if (validIds.length > 0 && candidate.currentValue.length > 0 && !validIds.includes(candidate.currentValue)) {
+        const fallback = validIds.includes('opencode/deepseek-v4.1-flash-free')
+          ? 'opencode/deepseek-v4.1-flash-free'
+          : (validIds.find((id) => id.startsWith('opencode/')) ?? validIds[0]);
+        try {
+          await session.applyConfigOption(candidate.configId, fallback);
+          modelSelect.currentValue = fallback;
+          this.appliedConfig.set(candidate.configId, fallback);
+          this.manager.logger?.warn?.(`[opencode-native] session ${session.sessionId}: stale model "${candidate.currentValue}" reset to "${fallback}"`);
+        } catch (error) {
+          this.manager.logger?.warn?.(`[opencode-native] session ${session.sessionId}: could not reset stale model: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    }
     const option = modelOptionOf(session.created?.configOptions);
     if (option !== null) {
       this.modelConfigId = option.configId;
@@ -696,9 +755,11 @@ class AcpChatConnection {
       throw new Error('ACP connection was closed before the turn started');
     }
     this.active += 1;
+    notifyAcpTurnStarted({ dshSessionId: this.sessionId, acpSessionId: this.session?.sessionId ?? null, agentId: this.agent.id });
     this.touch();
     this.sink = typeof sink === 'function' ? sink : null;
     let note = null;
+    let settledOpenCodeCursorId = null;
     try {
       const rawSessionOptions = this.manager.readSessionOptions?.(this.sessionId) ?? null;
       const sessionOptions = rawSessionOptions !== null && (!rawSessionOptions.agentId || rawSessionOptions.agentId === this.agent.id) ? rawSessionOptions : null;
@@ -706,6 +767,25 @@ class AcpChatConnection {
       const requested = model === DEFAULT_MODEL
         ? (optionModel.length > 0 && optionModel !== DEFAULT_MODEL ? optionModel : text(this.agent.model))
         : text(model);
+      // OpenCode sessions execute on the original background service so the
+      // TUI/mobile live event bus sees DSH-originated turns too. Do not write
+      // model/config through the separate ACP child server on this path.
+      if (this.agent.id === 'opencode') {
+        const record = this.manager.readSessionRecord?.(this.sessionId) ?? null;
+        const ocSessionId = record?.acpSessionId || this.session?.sessionId;
+        if (typeof ocSessionId === 'string' && ocSessionId.startsWith('ses_')) {
+          const result = await runOpenCodeOriginalTurn({
+            ocSessionId,
+            promptText,
+            model: requested,
+            signal,
+            sink: this.sink,
+          });
+          settledOpenCodeCursorId = typeof result.lastMessageId === 'string' ? result.lastMessageId : null;
+          this.hasPrompted = true;
+          return { outcome: result.outcome, note };
+        }
+      }
       if (requested.length > 0 && requested !== this.currentModel) {
         const applied = await this.session.applyModel(requested);
         if (applied.applied === true) this.currentModel = requested;
@@ -736,6 +816,12 @@ class AcpChatConnection {
       this.hasPrompted = true;
       return { outcome, note };
     } finally {
+      notifyAcpTurnSettled({
+        dshSessionId: this.sessionId,
+        acpSessionId: this.session?.sessionId ?? null,
+        agentId: this.agent.id,
+        ...(settledOpenCodeCursorId ? { openCodeCursorId: settledOpenCodeCursorId } : {}),
+      });
       this.sink = null;
       this.active -= 1;
       this.touch();
@@ -982,6 +1068,7 @@ export function createAcpChatProvider({
     const parts = [];
     for (const message of messages) {
       if (!message || (message.role !== 'user' && message.role !== 'assistant')) continue;
+      if (message.role === 'user' && !isGenuineUserMessage(message)) continue;
       const body = messageContentText(message).trim();
       if (body.length === 0) continue;
       parts.push(`${message.role === 'user' ? '用户' : '助手'}：${clamp(body, 700)}`);
@@ -992,7 +1079,7 @@ export function createAcpChatProvider({
 
   function buildPrompt(options, connection) {
     const messages = Array.isArray(options.messages) ? options.messages : [];
-    const users = messages.filter((message) => message && message.role === 'user' && messageContentText(message).trim().length > 0);
+    const users = messages.filter((message) => isGenuineUserMessage(message) && messageContentText(message).trim().length > 0);
     if (users.length === 0) return { error: 'ACP chat needs a text user message.' };
     // A resumed agent already owns every earlier turn. Re-sending them would
     // duplicate the whole conversation, so only the newest user message goes
@@ -1219,6 +1306,20 @@ export function createAcpChatProvider({
   }
 
   const adapter = {
+    // Required by newer DSH llm core during request preparation/compaction.
+    // ACP text streaming performs no DSH-side image downscaling itself; report
+    // no special pricing and preserve the caller's image target budget.
+    imageRequestPricing() {
+      return undefined;
+    },
+    imageRequestTarget(_provider, _model, image) {
+      return {
+        width: image.width,
+        height: image.height,
+        maxImageBytes: image.bytes,
+        imageTargetBytes: image.bytes,
+      };
+    },
     providerInfo(provider) {
       const agent = agentForProvider(provider);
       return {
@@ -1372,4 +1473,3 @@ export function createAcpChatProvider({
     sessionSnapshot: (sessionId) => connections.get(text(sessionId))?.statusSnapshot?.() ?? null,
   };
 }
-

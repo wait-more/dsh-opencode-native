@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "External agents (ACP)",
-    "description": "Connect Harness to OpenCode, Gemini CLI, Codex, Claude Agent, Cursor, Kimi and other ACP agents installed on this machine. Detect local agents, browse the official ACP Registry, and delegate tasks to them with the acp_delegate tool."
+    "title": "OpenCode Native Sessions",
+    "description": "Adopt existing OpenCode sessions as native DeepSeek Harness Sessions: the sidebar, workspaces, titles, history, search and events remain native DSH APIs so other plugins discover them like ordinary sessions. OpenCode retains full control of turns, tools, permissions, model switching, context and compaction; DSH is only the native presentation and mirror, with no local agent turns or compaction."
   }
 }

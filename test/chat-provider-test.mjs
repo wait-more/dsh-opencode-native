@@ -260,6 +260,20 @@ await test('a second prompt reuses the same ACP session', async () => {
   assert.match(textOf(chunks), /pong \[mock-1\]: second turn/);
 });
 
+await test('sends only genuine user input, not DSH runtime reminders appended as role:user', async () => {
+  const rig = createRig();
+  const chunks = await rig.prompt('reminder-session', [
+    { id: 'real', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '改一下 E13 的 B2 shot2' }] },
+    { id: 'time', role: 'user', source: { kind: 'time-context', form: 'snapshot' }, content: [{ type: 'text', text: '<system-reminder>Time sampled ...</system-reminder>' }] },
+    { id: 'ptc', role: 'user', source: { kind: 'ptc-mode' }, content: [{ type: 'text', text: '<system-reminder>fresh PTC environment</system-reminder>' }] },
+  ]);
+  const answer = textOf(chunks);
+  assert.equal(finishOf(chunks).kind, 'stop');
+  assert.match(answer, /改一下 E13 的 B2 shot2/);
+  assert.doesNotMatch(answer, /Time sampled|fresh PTC environment/);
+  rig.disposeSession('reminder-session');
+});
+
 await test('a selected model is applied with set_config_option', async () => {
   const chunks = await prompt('model switch', { model: 'mock-2' });
   assert.match(textOf(chunks), /pong \[mock-2\]: model switch/);

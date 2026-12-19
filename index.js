@@ -26,6 +26,10 @@
  */
 
 import { createAcpManager } from './manager.js';
+import { bootstrapOpenCodeNative, ensureOpenCodeAgent } from './opencode-bootstrap.js';
+import { readOpenCodeService, createOpenCodeClient } from './opencode-source.js';
+import { createMirrorWorker } from './opencode-mirror-worker.js';
+import { loadSessionMap } from './session-map.js';
 
 const PREFIX = '/acp-agents';
 const BODY_LIMIT = 1024 * 1024;
@@ -200,13 +204,59 @@ function streamWorkspaceEvents(ctx, request, response, manager, url) {
   response.on('close', cleanup);
 }
 
-export const inject = ['webServer', 'tools', 'subagents', 'subprocess'];
+export const inject = ['webServer', 'tools', 'subagents', 'subprocess', 'sessionData', 'sessions', 'sessionTitle'];
 
 export function apply(ctx) {
   const manager = createAcpManager(ctx);
+  let mirrorWorker = null;
 
-  void manager.start().catch((error) => {
-    ctx.logger?.warn?.(`[acp-agents] initialization failed: ${error instanceof Error ? error.message : String(error)}`);
+  void (async () => {
+    // 1) The fork's ACP route must know its OpenCode agent before ACP reads
+    //    its config/session maps.
+    await ensureOpenCodeAgent();
+    await manager.start();
+    // 2) Take over existing OpenCode sessions in the background. Each finished
+    //    session persists its native DSH materialization + ACP resume record.
+    const parsedLimit = Number.parseInt(process.env.DSH_OPENCODE_NATIVE_BOOTSTRAP_LIMIT ?? '', 10);
+    // Default: materialize every discovered OpenCode root. An explicit env
+    // limit remains available for staged rollout/troubleshooting.
+    const limit = Number.isInteger(parsedLimit) && parsedLimit >= 0 ? parsedLimit : 0;
+    const rolloutOnly = process.env.DSH_OPENCODE_NATIVE_ONLY
+      ? process.env.DSH_OPENCODE_NATIVE_ONLY.split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
+    const result = await bootstrapOpenCodeNative(ctx, {
+      ...(limit === 0 ? {} : { limit }),
+      ...(rolloutOnly.length > 0 ? { only: rolloutOnly } : {}),
+    });
+    ctx.logger?.info?.(`[opencode-native] bootstrap discovered=${result.results.discovered} materialized=${result.results.materialized} reused=${result.results.reused} failed=${result.results.failed} deferred=${result.results.deferred}`);
+    const client = createOpenCodeClient(await readOpenCodeService());
+    mirrorWorker = createMirrorWorker({ ctx, client, intervalMs: 1500 });
+    mirrorWorker.start();
+  })().catch((error) => {
+    ctx.logger?.warn?.(`[opencode-native] initialization failed: ${error instanceof Error ? error.message : String(error)}`);
+  });
+
+  // Read-only same-origin lookup used by the tiny sidebar icon client. It
+  // exposes no credentials, titles, message text, or Agent routes.
+  const disposeIconDataRoute = ctx.webServer.register({
+    kind: 'exact',
+    path: '/plugin/dsh-opencode-native/sessions',
+    async handler(request, response) {
+      if ((request.method || 'GET') !== 'GET') {
+        respond(request, response, 405, { ok: false, error: 'method-not-allowed' });
+        return;
+      }
+      try {
+        const map = await loadSessionMap(undefined, process.env);
+        const sessionIds = [...map.values()]
+          .filter((entry) => entry && entry.status === 'active')
+          .map((entry) => entry.dshSessionId)
+          .filter((id) => typeof id === 'string' && id.length > 0);
+        respond(request, response, 200, { ok: true, sessionIds });
+      } catch {
+        respond(request, response, 500, { ok: false, error: 'session-map-unavailable' });
+      }
+    },
   });
 
   const disposeRoute = ctx.webServer.register({
@@ -384,6 +434,8 @@ export function apply(ctx) {
       } catch {
         /* ignore */
       }
+      try { disposeIconDataRoute(); } catch { /* ignore */ }
+      try { mirrorWorker?.stop(); } catch { /* ignore */ }
       void manager.dispose();
     },
     'acp-agents: routes and runtime',

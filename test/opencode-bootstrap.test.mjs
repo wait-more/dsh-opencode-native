@@ -1,0 +1,97 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { bootstrapOpenCodeNative, openCodeAgentRecord, acpSnapshotKey, OPEN_CODE_PROVIDER } from '../opencode-bootstrap.js'
+import { loadSessionRecords } from '../store.js'
+import { dshSessionIdFor } from '../session-map.js'
+
+async function withHome(fn) {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-bootstrap-'))
+  const old = process.env.DSH_HOME
+  process.env.DSH_HOME = dir
+  try { return await fn(dir) } finally {
+    if (old === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = old
+    await rm(dir, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+test('bootstrap materializes missing roots, reuses existing, and seeds ACP session/load mapping', () => withHome(async (dir) => {
+  const env = { ...process.env, DSH_HOME: dir, USERPROFILE: 'C:\\Users\\demo' }
+  const agent = openCodeAgentRecord({ env })
+  const calls = []
+  const roots = [
+    { id: 'ses_existing', title: 'Existing', location: { directory: 'C:\\work\\a' }, time: { created: 10, updated: 20 }, model: { providerID: 'opencode', id: 'm1' } },
+    { id: 'ses_new', title: 'New', location: { directory: 'C:\\work\\b' }, time: { created: 11, updated: 21 }, model: { providerID: 'opencode', id: 'm2', variant: 'max' } },
+  ]
+  const client = {
+    async fetchAllMessages(id) {
+      assert.equal(id, 'ses_new')
+      return [{ id: 'm_new', type: 'assistant' }, { id: 'm_user', type: 'user' }]
+    },
+  }
+  const out = await bootstrapOpenCodeNative(null, {
+    env, agent, client,
+    discover: async () => roots,
+    sessionExists: (id) => id === dshSessionIdFor('ses_existing'),
+    materialize: async (args) => { calls.push(args); return {} },
+    logger: { warn() {} },
+  })
+  assert.deepEqual(out.results, { discovered: 2, materialized: 1, reused: 1, failed: 0, deferred: 0 })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].dshSessionId, dshSessionIdFor('ses_new'))
+  assert.equal(calls[0].provider, OPEN_CODE_PROVIDER)
+  assert.deepEqual(calls[0].messages.map((m) => m.id), ['m_user', 'm_new'])
+  assert.equal(calls[0].model.provider, 'acp-opencode')
+  assert.equal(calls[0].model.model, 'opencode/m2')
+  // OpenCode owns its variant; never copy it into DSH reasoningEffort.
+  assert.equal(calls[0].model.reasoningEffort, undefined)
+  const records = await loadSessionRecords()
+  assert.equal(records.size, 2)
+  const record = records.get(dshSessionIdFor('ses_new'))
+  assert.equal(record.acpSessionId, 'ses_new')
+  assert.equal(record.agentId, 'opencode')
+  assert.equal(record.method, 'session/load')
+  assert.equal(record.snapshotKey, acpSnapshotKey(agent))
+  assert.equal(record.cwd, 'C:\\work\\b')
+  assert.equal(out.map.get('ses_existing').status, 'active')
+  assert.equal(out.map.get('ses_new').status, 'active')
+}))
+
+test('bootstrap records materialization failure without writing an ACP mapping', () => withHome(async (dir) => {
+  const env = { ...process.env, DSH_HOME: dir }
+  const agent = openCodeAgentRecord({ env })
+  const out = await bootstrapOpenCodeNative(null, {
+    env, agent,
+    client: { async fetchAllMessages() { return [{ type: 'user', text: 'x' }, { type: 'idle' }] } },
+    discover: async () => [{ id: 'ses_bad', title: 'Bad', location: { directory: 'C:\\b' }, time: { updated: 1 } }],
+    sessionExists: () => false,
+    materialize: async () => { throw new Error('disk full') },
+    logger: { warn() {} },
+  })
+  assert.equal(out.results.failed, 1)
+  assert.equal(out.map.get('ses_bad').status, 'error')
+  assert.match(out.map.get('ses_bad').error, /disk full/)
+  assert.equal((await loadSessionRecords()).size, 0)
+}))
+
+test('bootstrap limit defers remaining roots for a later pass', () => withHome(async (dir) => {
+  const env = { ...process.env, DSH_HOME: dir }
+  const agent = openCodeAgentRecord({ env })
+  const roots = [1, 2, 3].map((n) => ({ id: `ses_${n}`, title: `T${n}`, location: { directory: `C:\\w${n}` }, time: { updated: n } }))
+  const out = await bootstrapOpenCodeNative(null, {
+    env, agent,
+    client: {},
+    discover: async () => roots,
+    sessionExists: () => true,
+    limit: 1,
+    logger: { warn() {} },
+  })
+  assert.equal(out.results.reused, 1)
+  assert.equal(out.results.deferred, 2)
+  assert.equal(out.map.get('ses_2').status, 'pending')
+  assert.equal((await loadSessionRecords()).size, 1)
+}))

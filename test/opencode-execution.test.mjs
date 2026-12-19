@@ -1,0 +1,82 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { resolveOpenCodeModel, runOpenCodeOriginalTurn } from '../opencode-execution.js'
+
+const response = (body) => ({ ok: true, status: 200, async text() { return JSON.stringify(body) } })
+
+test('resolveOpenCodeModel preserves model when unchanged and splits provider/model correctly', () => {
+  const current = { providerID: 'opencode', id: 'subq-savant-1.4-free', variant: 'max' }
+  assert.equal(resolveOpenCodeModel('subq-savant-1.4-free', current), null)
+  assert.equal(resolveOpenCodeModel('opencode/subq-savant-1.4-free', current), null)
+  assert.deepEqual(resolveOpenCodeModel('mimo-v2.6-flash-free', current), { providerID: 'opencode', id: 'mimo-v2.6-flash-free' })
+  assert.deepEqual(resolveOpenCodeModel('openrouter/anthropic/claude-sonnet', current), { providerID: 'openrouter', id: 'anthropic/claude-sonnet' })
+})
+
+test('original-server transport posts real prompt to same session and streams tool/text progress', async () => {
+  const oldIdle = { id: 'oldIdle', type: 'idle', time: { created: 1 } }
+  const user = { id: 'u1', type: 'user', time: { created: 100 }, text: '实际正文' }
+  const toolStep = { id: 'a1', type: 'assistant', time: { created: 101, completed: 102 }, finish: 'tool-calls', content: [
+    { type: 'reasoning', text: '先检查文件' },
+    { type: 'tool', id: 'call_1', name: 'shell', state: { status: 'completed', input: { command: 'echo hi' }, content: [{ type: 'text', text: 'hi' }] } },
+  ] }
+  const finalStep = { id: 'a2', type: 'assistant', time: { created: 103, completed: 104 }, finish: 'stop', content: [{ type: 'text', text: '已经改好。' }] }
+  const finished = { id: 'done', type: 'idle', time: { created: 105 }, outcome: 'succeeded' }
+  let messages = [oldIdle]
+  const calls = []
+  const fakeFetch = async (url, options = {}) => {
+    const path = new URL(url).pathname
+    calls.push({ method: options.method ?? 'GET', path, body: options.body ? JSON.parse(options.body) : null })
+    if (path.endsWith('/model')) return response(null)
+    if (path.endsWith('/message')) return response({ data: messages })
+    if (path.endsWith('/prompt')) return response({ data: user })
+    if (/\/api\/session\/ses_test$/.test(path)) return response({ data: { id: 'ses_test', model: { providerID: 'opencode', id: 'subq-savant-1.4-free', variant: 'max' } } })
+    throw new Error('unexpected ' + options.method + ' ' + path)
+  }
+  const updates = []
+  const resultPromise = runOpenCodeOriginalTurn({ ocSessionId: 'ses_test', promptText: '实际正文', model: 'opencode/mimo-v2.6-flash-free', sink: (u) => updates.push(u), pollMs: 1 }, {
+    fetch: fakeFetch, readService: async () => ({ url: 'http://127.0.0.1:1', password: 'p' }),
+  })
+  await new Promise((resolve) => setTimeout(resolve, 8))
+  messages = [toolStep, user, oldIdle]
+  await new Promise((resolve) => setTimeout(resolve, 8))
+  messages = [finished, finalStep, toolStep, user, oldIdle]
+  const result = await resultPromise
+  assert.equal(result.outcome.stopReason, 'end_turn')
+  assert.deepEqual(calls.find((c) => c.path.endsWith('/prompt')).body, { text: '实际正文' })
+  assert.deepEqual(calls.find((c) => c.path.endsWith('/model')).body, { model: { providerID: 'opencode', id: 'mimo-v2.6-flash-free' } })
+  assert.ok(calls.every((c) => c.path.includes('ses_test')))
+  assert.ok(updates.some((u) => u.sessionUpdate === 'agent_thought_chunk' && u.content.text.includes('先检查')))
+  assert.ok(updates.some((u) => u.sessionUpdate === 'tool_call' && u.toolCallId === 'call_1' && u.status === 'completed'))
+  assert.ok(updates.some((u) => u.sessionUpdate === 'agent_message_chunk' && u.content.text === '已经改好。'))
+})
+
+test('transport reports running background job at first idle and returns exact idle cursor for later wake', async () => {
+  const oldIdle = { id: 'oldIdle', type: 'idle', time: { created: 1 } }
+  const user = { id: 'u-bg', type: 'user', time: { created: 100 }, text: '生成片子' }
+  const bgStep = { id: 'bg-step', type: 'assistant', finish: 'tool-calls', time: { created: 101, completed: 102 }, content: [{
+    type: 'tool', id: 'call_bg', name: 'shell', state: { status: 'completed', input: { background: true, command: 'produce.py' }, metadata: { status: 'running', shellID: 'sh_bg1' }, content: [{ type: 'text', text: 'Command moved to the background (shell ID: sh_bg1).' }] },
+  }] }
+  const finalText = { id: 'a-bg-final', type: 'assistant', finish: 'stop', time: { created: 103, completed: 104 }, content: [{ type: 'text', text: '出片后验收。' }] }
+  const firstIdle = { id: 'idle-bg-first', type: 'idle', outcome: 'succeeded', time: { created: 105 } }
+  const messages = [firstIdle, finalText, bgStep, user, oldIdle]
+  const calls = []
+  let prompted = false
+  const fakeFetch = async (url, options = {}) => {
+    const path = new URL(url).pathname
+    calls.push({ method: options.method ?? 'GET', path, body: options.body ? JSON.parse(options.body) : null })
+    if (path.endsWith('/message')) return response({ data: prompted ? messages : [oldIdle] })
+    if (path.endsWith('/prompt')) { prompted = true; return response({ data: user }) }
+    if (/\/api\/session\/ses_bg$/.test(path)) return response({ data: { id: 'ses_bg', model: { providerID: 'opencode', id: 'subq-savant-1.4-free', variant: 'max' } } })
+    throw new Error('unexpected ' + path)
+  }
+  const updates = []
+  const result = await runOpenCodeOriginalTurn({ ocSessionId: 'ses_bg', promptText: '生成片子', model: 'opencode/subq-savant-1.4-free', sink: (u) => updates.push(u), pollMs: 1 }, {
+    fetch: fakeFetch, readService: async () => ({ url: 'http://127.0.0.1:1', password: 'p' }),
+  })
+  assert.equal(result.outcome.stopReason, 'end_turn')
+  assert.equal(result.lastMessageId, 'idle-bg-first')
+  assert.ok(!calls.some((c) => c.path.endsWith('/model')))
+  const finalChunk = updates.filter((u) => u.sessionUpdate === 'agent_message_chunk').map((u) => u.content.text).join('')
+  assert.match(finalChunk, /出片后验收。/)
+  assert.match(finalChunk, /后台任务运行中 · sh_bg1/)
+})

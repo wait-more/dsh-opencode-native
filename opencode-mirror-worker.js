@@ -1,0 +1,441 @@
+/* Background mirror: OpenCode TUI/mobile-originated messages → DSH native log. */
+
+import { randomUUID } from 'node:crypto'
+import { appendFileSync, mkdirSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { loadSessionMap, saveSessionMap } from './session-map.js'
+import { advanceCursor, canMirrorExternally, newMessagesAfterCursor } from './opencode-mirror.js'
+import { translateOpenCodeMessages } from './native-materialize.js'
+import { subscribeAcpTurns } from './mirror-events.js'
+import { backgroundCompletionHint, backgroundJobIdOf, backgroundRunningHint, runningBackgroundJobsFromMessage } from './opencode-background.js'
+
+const TURN_TYPES = new Set(['turn/start', 'turn/end', 'step/start', 'step/end', 'system/message', 'assistant/message', 'tool/call', 'tool/result'])
+
+function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)) }
+
+/** Append completed external OpenCode messages as one or more native DSH turns. */
+export async function appendExternalMessages(ctx, dshSessionId, messages, { provider = 'acp-opencode' } = {}) {
+  if (!ctx || !dshSessionId || !Array.isArray(messages) || messages.length === 0) return 0
+  return withWritableNativeSession(ctx, dshSessionId, async (session) => {
+    const maxTurn = maxTurnOf(session)
+    let appended = 0
+    const translated = translateOpenCodeMessages(messages, { provider })
+    for (const [type, payload, opts] of translated) {
+      // Incremental external content never adds another protected system head.
+      if (type === 'system/message') continue
+      let data = payload
+      if (TURN_TYPES.has(type) && data && typeof data.turn === 'number') data = { ...data, turn: Math.max(1, maxTurn) + data.turn }
+      if (opts === undefined) session.append(type, data)
+      else session.append(type, data, opts)
+      appended += 1
+    }
+    await ctx.sessions.flush(session)
+    return appended
+  })
+}
+
+function maxTurnOf(session) {
+  const existing = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : []
+  let maxTurn = 0
+  for (const event of existing) if (event && event.type === 'turn/start' && event.data && typeof event.data.turn === 'number') maxTurn = Math.max(maxTurn, event.data.turn)
+  return maxTurn
+}
+
+async function withWritableNativeSession(ctx, dshSessionId, work, keep = null) {
+  let session = ctx.sessions.get(dshSessionId) || null
+  let detach = null
+  let opened = false
+  if (!session && keep && keep.has(dshSessionId)) session = keep.get(dshSessionId).session
+  if (!session) {
+    const data = await ctx.sessionData.open(dshSessionId, { mode: 'write' })
+    session = ctx.sessions.prepare(data, { mode: 'restore' })
+    await data.flush()
+    detach = ctx.sessions.enter(session)
+    ctx.sessions.announce(session)
+    await sleep(250)
+    opened = true
+    if (keep) keep.set(dshSessionId, { session, detach })
+  }
+  try {
+    return await work(session)
+  } finally {
+    if (opened && detach && !(keep && keep.has(dshSessionId))) detach()
+  }
+}
+
+function releaseLiveSession(dshSessionId, keep) {
+  const handle = keep?.get?.(dshSessionId)
+  if (!handle) return false
+  keep.delete(dshSessionId)
+  try { handle.detach?.() } catch { /* already released */ }
+  return true
+}
+
+/** detach() makes the DSH controller forget a cold row; restore the same native session in its list. */
+async function republishNativeRow(ctx, dshSessionId, logger) {
+  try {
+    await sleep(20)
+    const sc = typeof ctx?.get === 'function' ? ctx.get('sessionController') : null
+    if (!sc || typeof sc.list !== 'function') return
+    const listed = await sc.list({}, AbortSignal.timeout(30000))
+    const items = Array.isArray(listed && listed.items) ? listed.items : (Array.isArray(listed) ? listed : [])
+    const item = items.find((row) => row && String(row.sessionId) === dshSessionId)
+    if (item) ctx.emit('api-session/added', item)
+  } catch (error) {
+    logger?.warn?.(`[opencode-native] republish ${dshSessionId} failed: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+/**
+ * Externally started long turn: make the user's message visible immediately as
+ * an OPEN native turn (no step/turn end yet). This keeps DSH live without
+ * emitting one "completed" row per internal OpenCode tool step.
+ */
+export async function appendExternalTurnStart(ctx, dshSessionId, userMessage, { provider = 'acp-opencode', liveSessions = null } = {}) {
+  if (!ctx || !dshSessionId || !userMessage || (userMessage.type !== 'user' && userMessage.type !== 'synthetic')) return null
+  return withWritableNativeSession(ctx, dshSessionId, async (session) => {
+    const turn = maxTurnOf(session) + 1
+    if (userMessage.type === 'synthetic') {
+      // OpenCode's background job completion wakes the same session without a
+      // user message. Show a visible completion hint as step 1; the actual
+      // continuation assistant/tool steps start at step 2.
+      const hint = backgroundCompletionHint(userMessage)
+      if (!hint) return null
+      session.append('turn/start', { turn })
+      session.append('step/start', { turn, step: 1 })
+      session.append('assistant/message', {
+        turn,
+        step: 1,
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: hint }],
+          source: { kind: 'model', provider, model: 'opencode-background' },
+          id: randomUUID(),
+        },
+        stream: [],
+      }, { surfaceOp: 'append' })
+      session.append('step/end', { turn, step: 1 })
+      await ctx.sessions.flush(session)
+      return turn
+    }
+    const translated = translateOpenCodeMessages([userMessage, { type: 'idle', time: { created: Date.now() } }], { provider })
+    const allowed = new Set(['turn/start', 'step/start', 'user/message'])
+    let wroteUser = false
+    for (const [type, payload, opts] of translated) {
+      if (!allowed.has(type)) continue
+      let data = payload
+      if (data && typeof data.turn === 'number') data = { ...data, turn }
+      if (opts === undefined) session.append(type, data)
+      else session.append(type, data, opts)
+      if (type === 'user/message') wroteUser = true
+    }
+    if (!wroteUser) return null
+    await ctx.sessions.flush(session)
+    return turn
+  }, liveSessions)
+}
+
+/** Complete the already-open native turn with one aggregated assistant message + tools. */
+export async function appendExternalTurnFinish(ctx, dshSessionId, turnMessages, { turn, provider = 'acp-opencode' } = {}) {
+  if (!ctx || !dshSessionId || !Number.isInteger(turn) || !Array.isArray(turnMessages) || turnMessages.length === 0) return 0
+  return withWritableNativeSession(ctx, dshSessionId, async (session) => {
+    const translated = translateOpenCodeMessages(turnMessages, { provider })
+    const skip = new Set(['system/message', 'turn/start', 'step/start', 'user/message'])
+    let appended = 0
+    for (const [type, payload, opts] of translated) {
+      if (skip.has(type)) continue
+      let data = payload
+      if (TURN_TYPES.has(type) && data && typeof data.turn === 'number') data = { ...data, turn }
+      if (opts === undefined) session.append(type, data)
+      else session.append(type, data, opts)
+      appended += 1
+    }
+    await ctx.sessions.flush(session)
+    return appended
+  })
+}
+
+/** Append ONE completed OpenCode assistant/tool step to the already-open native turn. */
+export async function appendExternalStep(ctx, dshSessionId, assistantMessage, { turn, step, stepOpen = true, provider = 'acp-opencode', liveSessions = null, pendingBackgroundIds = [] } = {}) {
+  if (!ctx || !dshSessionId || !assistantMessage || assistantMessage.type !== 'assistant' || !Number.isInteger(turn) || !Number.isInteger(step)) return false
+  const finish = typeof assistantMessage.finish === 'string' ? assistantMessage.finish : ''
+  const isFinal = finish.length > 0 && finish !== 'tool-calls'
+  return withWritableNativeSession(ctx, dshSessionId, async (session) => {
+    if (!stepOpen) session.append('step/start', { turn, step })
+    const translated = translateOpenCodeMessages([assistantMessage], { provider })
+    const keep = new Set(['assistant/message', 'tool/call', 'tool/result'])
+    let wrote = false
+    for (const [type, payload, opts] of translated) {
+      if (!keep.has(type)) continue
+      let data = payload
+      if (data && typeof data.turn === 'number') data = { ...data, turn, step }
+      else if (data && typeof data === 'object' && type === 'assistant/message') data = { ...data, turn, step }
+      if (opts === undefined) session.append(type, data)
+      else session.append(type, data, opts)
+      wrote = true
+    }
+    if (!wrote) return false
+    session.append('step/end', { turn, step })
+    if (isFinal) {
+      const pendingHint = backgroundRunningHint(pendingBackgroundIds)
+      if (pendingHint) {
+        const hintStep = step + 1
+        session.append('step/start', { turn, step: hintStep })
+        session.append('assistant/message', {
+          turn,
+          step: hintStep,
+          message: {
+            role: 'assistant',
+            content: [{ type: 'text', text: pendingHint }],
+            source: { kind: 'model', provider, model: 'opencode-background' },
+            id: randomUUID(),
+          },
+          stream: [],
+        }, { surfaceOp: 'append' })
+        session.append('step/end', { turn, step: hintStep })
+      }
+      session.append('turn/end', { turn, reason: 'completed' })
+    }
+    await ctx.sessions.flush(session)
+    return isFinal
+  }, liveSessions)
+}
+
+/** Close an external turn on OpenCode idle when no final assistant message followed. */
+export async function closeExternalOpenTurn(ctx, dshSessionId, { turn, step, stepOpen = false, liveSessions = null, pendingBackgroundIds = [] } = {}) {
+  if (!ctx || !dshSessionId || !Number.isInteger(turn)) return 0
+  return withWritableNativeSession(ctx, dshSessionId, async (session) => {
+    if (stepOpen && Number.isInteger(step)) {
+      session.append('step/end', { turn, step })
+      if (backgroundRunningHint(pendingBackgroundIds)) step += 1
+    }
+    const pendingHint = backgroundRunningHint(pendingBackgroundIds)
+    if (pendingHint) {
+      const hintStep = Number.isInteger(step) ? step : 1
+      session.append('step/start', { turn, step: hintStep })
+      session.append('assistant/message', {
+        turn,
+        step: hintStep,
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: pendingHint }],
+          source: { kind: 'model', provider: 'acp-opencode', model: 'opencode-background' },
+          id: randomUUID(),
+        },
+        stream: [],
+      }, { surfaceOp: 'append' })
+      session.append('step/end', { turn, step: hintStep })
+    }
+    session.append('turn/end', { turn, reason: 'completed' })
+    await ctx.sessions.flush(session)
+    return 1
+  }, liveSessions)
+}
+
+export function createMirrorWorker({
+  ctx, client, env = process.env, logger = ctx?.logger ?? console, intervalMs = 1500, mapFile,
+  append = appendExternalMessages,
+  openTurn = appendExternalTurnStart,
+  finishTurn = appendExternalTurnFinish,
+  appendStep = appendExternalStep,
+  closeOpenTurn = closeExternalOpenTurn,
+}) {
+  let timer = null
+  let running = false
+  let disposed = false
+  const liveSessions = new Map()
+  const acpActive = new Set()
+  const skipDshTurn = new Map()
+  const unsubscribe = subscribeAcpTurns((event) => {
+    const id = typeof event?.dshSessionId === 'string' ? event.dshSessionId : ''
+    if (!id) return
+    if (event.phase === 'started') { acpActive.add(id); skipDshTurn.delete(id) }
+    else if (event.phase === 'settled') {
+      acpActive.delete(id)
+      skipDshTurn.set(id, typeof event.openCodeCursorId === 'string' && event.openCodeCursorId ? event.openCodeCursorId : null)
+    }
+  })
+
+  async function tick() {
+    if (running || disposed) return
+    running = true
+    try {
+      let map = await loadSessionMap(mapFile, env)
+      let dirty = false
+      for (const [ocId, mapping] of map) {
+        if (!mapping || mapping.status !== 'active') continue
+        const dshId = mapping.dshSessionId
+        try {
+          // DSH-originated ACP turn: DSH already wrote its own transcript.
+          // Advance past the OpenCode messages it produced, never mirror them.
+          if (skipDshTurn.has(dshId)) {
+            const expectedCursorId = skipDshTurn.get(dshId)
+            const recent = await client.getRecentMessages(ocId, { limit: 20 })
+            // Prefer the exact idle observed by the original-server transport.
+            // newer messages may already be OpenCode's background-task wake-up
+            // and must remain eligible for normal external mirroring.
+            const cursorId = expectedCursorId || (recent && recent[0] && recent[0].id) || null
+            if (cursorId && cursorId !== mapping.lastMirroredMessageId) {
+              const found = Array.isArray(recent) ? recent.find((message) => message && message.id === cursorId) : null
+              mapping.lastMirroredMessageId = cursorId
+              mapping.lastMirroredAt = found && found.time && Number.isFinite(found.time.created) ? found.time.created : Date.now()
+              dirty = true
+            }
+            skipDshTurn.delete(dshId)
+            continue
+          }
+          const agents = typeof ctx?.get === 'function' ? ctx.get('agents') : ctx?.agents
+          const dshAgent = agents?.get?.(dshId) ?? null
+          const phase = dshAgent?.phase?.kind
+          const live = Boolean(ctx?.sessions?.get?.(dshId))
+          const mirrorAllowed = () => canMirrorExternally({
+            agentPhase: agents?.get?.(dshId)?.phase?.kind,
+            dshSessionLive: Boolean(ctx?.sessions?.get?.(dshId)),
+            activeAcpTurn: acpActive.has(dshId),
+          })
+          if (!mirrorAllowed()) continue
+          const recent = await client.getRecentMessages(ocId, { limit: 200 })
+          // The fetch above is an await point. Re-check immediately before any
+          // write: a phone/desktop message may have started a DSH Agent turn
+          // while the HTTP request was in flight. Writing then would collide
+          // on the same native turn number.
+          if (!mirrorAllowed()) continue
+          if (Number.isInteger(mapping.mirrorOpenTurn)) {
+            const fresh = newMessagesAfterCursor(recent, mapping.lastMirroredMessageId)
+            if (fresh === null) {
+              await closeOpenTurn(ctx, dshId, { turn: mapping.mirrorOpenTurn, step: mapping.mirrorOpenStep, stepOpen: mapping.mirrorStepOpen === true, liveSessions })
+              if (releaseLiveSession(dshId, liveSessions)) await republishNativeRow(ctx, dshId, logger)
+              if (recent[0] && recent[0].id) {
+                mapping.lastMirroredMessageId = recent[0].id
+                mapping.lastMirroredAt = Date.now()
+              }
+              delete mapping.mirrorOpenTurn
+              delete mapping.mirrorOpenStep
+              delete mapping.mirrorStepOpen
+              delete mapping.mirrorOpenSeen
+              dirty = true
+              continue
+            }
+            const seen = new Set(Array.isArray(mapping.mirrorOpenSeen) ? mapping.mirrorOpenSeen : [])
+            const backgroundJobs = new Set(Array.isArray(mapping.mirrorBackgroundJobs) ? mapping.mirrorBackgroundJobs : [])
+            let openStep = Number.isInteger(mapping.mirrorOpenStep) ? mapping.mirrorOpenStep : 1
+            let stepOpen = mapping.mirrorStepOpen === true
+            for (const message of fresh) {
+              if (!message || typeof message !== 'object') continue
+              if (message.type === 'assistant' && typeof message.id === 'string' && !seen.has(message.id)) {
+                const settled = Boolean(message.finish || (message.time && message.time.completed))
+                if (!settled) continue
+                for (const job of runningBackgroundJobsFromMessage(message)) backgroundJobs.add(job.id)
+                mapping.mirrorBackgroundJobs = [...backgroundJobs]
+                dirty = true
+                const isFinal = await appendStep(ctx, dshId, message, { turn: mapping.mirrorOpenTurn, step: openStep, stepOpen, provider: 'acp-opencode', liveSessions, pendingBackgroundIds: [...backgroundJobs] })
+                seen.add(message.id)
+                mapping.mirrorOpenSeen = [...seen]
+                dirty = true
+                if (isFinal) {
+                  mapping.lastMirroredMessageId = message.id
+                  mapping.lastMirroredAt = message.time && Number.isFinite(message.time.created) ? message.time.created : Date.now()
+                  delete mapping.mirrorOpenTurn
+                  delete mapping.mirrorOpenStep
+                  delete mapping.mirrorStepOpen
+                  delete mapping.mirrorOpenSeen
+                  logger.info?.(`[opencode-native] final mirrored step ${openStep} closed turn ${mapping.mirrorOpenTurn} ${ocId} -> ${dshId}`)
+                  if (releaseLiveSession(dshId, liveSessions)) await republishNativeRow(ctx, dshId, logger)
+                  break
+                }
+                openStep += 1
+                stepOpen = false
+                mapping.mirrorOpenStep = openStep
+                mapping.mirrorStepOpen = false
+                logger.info?.(`[opencode-native] live mirrored tool step -> turn ${mapping.mirrorOpenTurn} step ${openStep - 1} ${ocId} -> ${dshId}`)
+              } else if (message.type === 'idle') {
+                await closeOpenTurn(ctx, dshId, { turn: mapping.mirrorOpenTurn, step: openStep, stepOpen, liveSessions, pendingBackgroundIds: [...backgroundJobs] })
+                if (releaseLiveSession(dshId, liveSessions)) await republishNativeRow(ctx, dshId, logger)
+                mapping.lastMirroredMessageId = message.id
+                mapping.lastMirroredAt = message.time && Number.isFinite(message.time.created) ? message.time.created : Date.now()
+                delete mapping.mirrorOpenTurn
+                delete mapping.mirrorOpenStep
+                delete mapping.mirrorStepOpen
+                delete mapping.mirrorOpenSeen
+                dirty = true
+                logger.info?.(`[opencode-native] idle closed live mirrored turn ${ocId} -> ${dshId}`)
+                break
+              }
+            }
+            continue
+          }
+          let result = advanceCursor(recent, mapping.lastMirroredMessageId)
+          if (result.messages === null) {
+            // Cursor fell out of the recent window. Do not fabricate a diff from
+            // the tail; re-anchor and let a full resync handle older messages.
+            if (recent[0] && recent[0].id) {
+              mapping.lastMirroredMessageId = recent[0].id
+              mapping.lastMirroredAt = Date.now()
+              dirty = true
+            }
+            continue
+          }
+          if (result.messages.length > 0) {
+            await append(ctx, dshId, result.messages, { provider: 'acp-opencode' })
+            mapping.lastMirroredMessageId = result.cursor
+            if (result.lastMirroredAt) mapping.lastMirroredAt = result.lastMirroredAt
+            dirty = true
+            logger.info?.(`[opencode-native] mirrored ${result.messages.length} external messages ${ocId} -> ${dshId}`)
+          } else {
+            const fresh = newMessagesAfterCursor(recent, mapping.lastMirroredMessageId)
+            const starter = Array.isArray(fresh)
+              ? fresh.find((message) => message && (message.type === 'user' || (message.type === 'synthetic' && backgroundCompletionHint(message))))
+              : null
+            if (starter) {
+              const syntheticWake = starter.type === 'synthetic'
+              if (syntheticWake) {
+                const completedId = backgroundJobIdOf(starter)
+                if (completedId && Array.isArray(mapping.mirrorBackgroundJobs)) {
+                  const remaining = mapping.mirrorBackgroundJobs.filter((id) => id !== completedId)
+                  if (remaining.length > 0) mapping.mirrorBackgroundJobs = remaining
+                  else delete mapping.mirrorBackgroundJobs
+                }
+              }
+              const turn = await openTurn(ctx, dshId, starter, { provider: 'acp-opencode', liveSessions })
+              if (Number.isInteger(turn)) {
+                mapping.mirrorOpenTurn = turn
+                mapping.mirrorOpenStep = syntheticWake ? 2 : 1
+                mapping.mirrorStepOpen = !syntheticWake
+                mapping.mirrorOpenSeen = []
+                dirty = true
+                logger.info?.(`[opencode-native] opened live mirrored ${syntheticWake ? 'background continuation' : 'turn'} ${turn} ${ocId} -> ${dshId}`)
+              }
+            }
+          }
+        } catch (error) {
+          const detail = error instanceof Error ? `${error.message}\n${error.stack || ''}` : String(error)
+          logger.warn?.(`[opencode-native] mirror ${ocId} failed: ${error instanceof Error ? error.message : String(error)}`)
+          try {
+            const dir = join(homedir(), '.dsh', 'opencode-native')
+            mkdirSync(dir, { recursive: true })
+            appendFileSync(join(dir, 'mirror-errors.log'), `[${new Date().toISOString()}] ${ocId} ${dshId}\n${detail}\n\n`)
+          } catch { /* diagnostics must not break the loop */ }
+        }
+      }
+      if (dirty && !disposed) await saveSessionMap(map, mapFile, env)
+    } finally { running = false }
+  }
+
+  return {
+    tick,
+    start() {
+      if (timer !== null || disposed) return
+      timer = setInterval(() => { void tick() }, intervalMs)
+      timer.unref?.()
+      void tick()
+    },
+    stop() {
+      disposed = true
+      if (timer !== null) clearInterval(timer)
+      timer = null
+      unsubscribe()
+      for (const id of [...liveSessions.keys()]) releaseLiveSession(id, liveSessions)
+    },
+  }
+}

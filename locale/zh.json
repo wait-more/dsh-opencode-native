@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "外部 Agent（ACP）",
-    "description": "通过 Agent Client Protocol 把 DeepSeek Harness 连接到本机的 OpenCode、Gemini CLI、Codex、Claude Agent、Cursor、Kimi 等 Agent：自动探测本机安装、接入官方 ACP Registry，并可用 acp_delegate 工具把任务交给它们。"
+    "title": "OpenCode 原生会话",
+    "description": "把已有的 OpenCode 会话接管为 DSH 原生 Session：侧栏、工作区、标题、历史、搜索与事件仍由 DSH 原生接口提供，其他插件可像发现普通会话一样发现它们。所有回合、工具调用、权限、模型切换、上下文与压缩均由 OpenCode 原生控制，DSH 只保留原生展示与镜像，不运行本地 Agent 回合或压缩。"
   }
 }
