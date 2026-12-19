@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { createAcpRunner, buildLaunchPlan, resolveAgentCwd, openAcpChatSession } from '../acp-client.js';
+import { createAcpRunner, buildLaunchPlan, resolveAgentCwd, openAcpChatSession } from '../src/acp/acp-client.js';
 import { createLocalSubprocess } from './local-subprocess.js';
 
 const here = dirname(fileURLToPath(import.meta.url));

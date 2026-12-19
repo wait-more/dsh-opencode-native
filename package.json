@@ -1,6 +1,6 @@
 {
   "name": "dsh-opencode-native",
-  "version": "0.1.23",
+  "version": "0.1.25",
   "description": "Expose existing OpenCode sessions as native DeepSeek Harness sessions while OpenCode keeps ownership of turns, tools, permissions, models, context and compaction.",
   "license": "MIT",
   "keywords": [
@@ -23,35 +23,18 @@
   },
   "files": [
     "index.js",
-    "manager.js",
-    "acp-client.js",
-    "acp-options.js",
-    "workspace.js",
-    "chat-provider.js",
-    "catalog.js",
-    "store.js",
     "client.js",
     "cordis.patch.yml",
+    "src",
     "locale/*.json",
     "icon.svg",
     "README.md",
+    "README.en.md",
     "LICENSE",
-    "ARCHITECTURE.md",
-    "opencode-source.js",
-    "session-map.js",
-    "native-materialize.js",
-    "opencode-bootstrap.js",
-    "opencode-mirror.js",
-    "mirror-events.js",
-    "opencode-mirror-worker.js",
-    "opencode-label.js",
-    "opencode-execution.js",
-    "opencode-background.js",
-    "opencode-events.js",
-    "opencode-deletion.js"
+    "docs"
   ],
   "scripts": {
-    "test": "node --test test/opencode-native.test.mjs test/native-materialize.test.mjs test/opencode-bootstrap.test.mjs test/opencode-mirror.test.mjs test/opencode-mirror-worker.test.mjs test/opencode-label.test.mjs test/opencode-execution.test.mjs test/opencode-background.test.mjs test/opencode-deletion.test.mjs",
+    "test": "node --test test/opencode/native-materialize.test.mjs test/opencode/opencode-background.test.mjs test/opencode/opencode-bootstrap.test.mjs test/opencode/opencode-deletion.test.mjs test/opencode/opencode-execution.test.mjs test/opencode/opencode-label.test.mjs test/opencode/opencode-mirror-worker.test.mjs test/opencode/opencode-mirror.test.mjs test/opencode/opencode-native.test.mjs",
     "test:upstream": "node test/run-tests.mjs && node test/chat-provider-test.mjs && node test/manager-test.mjs"
   },
   "dsh": {

@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createAcpChatProvider } from '../chat-provider.js';
+import { createAcpChatProvider } from '../src/acp/chat-provider.js';
 import { createLocalSubprocess } from './local-subprocess.js';
 
 const here = dirname(fileURLToPath(import.meta.url));

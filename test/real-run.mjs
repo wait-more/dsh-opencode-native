@@ -3,7 +3,7 @@
  *
  * Not part of the shipped bundle. Set ACP_TEST_MODEL to select a model. */
 
-import { createAcpRunner } from '../acp-client.js';
+import { createAcpRunner } from '../src/acp/acp-client.js';
 import { createLocalSubprocess } from './local-subprocess.js';
 
 const separator = process.argv.indexOf('--');

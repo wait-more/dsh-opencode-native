@@ -1,162 +1,95 @@
-# External Agents (ACP)
+# OpenCode Native Sessions
 
-[中文](README.md) | English
+[中文](README.md)
 
-Connect agents already installed on this machine to DeepSeek Harness by launching them as separate processes over the [Agent Client Protocol](https://agentclientprotocol.com) (ACP). Once enabled, an agent shows up in two places:
+**dsh-opencode-native** adopts existing OpenCode sessions as native DeepSeek Harness (DSH) Sessions, while OpenCode remains the sole owner and execution engine.
 
-- **Native chat window**: every enabled agent is registered as an ACP model route. Pick it in the model picker of an ordinary session and its answers stream straight into the current chat window; the sidebar, titles, history and search keep working as usual.
-- **Subagent delegation**: the model can also hand a one-off task to an external agent with `acp_delegate`, and the result arrives as a subagent completion notice.
+> OpenCode runs the session; DSH provides native discovery, presentation, integration and live mirroring.
 
-The plugin does three things:
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the module layout, data flows and ownership boundaries. Historical discussion drafts are archived under [docs/archive](docs/archive/acp-main-window-design.md) and do not describe the current implementation.
 
-1. **Detection**: scans `PATH` (on Windows, resolving `.exe` / `.cmd` / `.bat` through `PATHEXT`) for ACP agents installed on this machine and reports their executable paths.
-2. **Official registry**: fetches [`cdn.agentclientprotocol.com/registry/v1/latest/registry.json`](https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json), lists the agents the registry covers, and lets `npx` / `uvx` entries be added and run on demand (downloaded by npx/uvx on first run).
-3. **Opt-in and configurable**: enable agents one by one in **Settings → External Agents (ACP)**, edit their command and arguments, choose a model, test the connection and pick a default agent.
+## Features
 
-## Install
+- **Adopt existing sessions.** Discover local OpenCode root sessions, keep their original `ses_*` IDs and create a stable native DSH Session for each. No blank copy is created.
+- **Natively discoverable.** Each session has real DSH workspace membership, original title, history, search, projections and events, so other plugins can discover it like an ordinary Session. The sidebar uses a small dedicated teal/purple two-card badge; it does not prefix titles with text.
+- **DSH → OpenCode.** User messages sent from DSH go directly to the same OpenCode session. OpenCode remains responsible for the model, tools, permissions, context and compaction. Model changes are written back to that same session too.
+- **OpenCode → DSH.** New turns produced by the TUI or mobile client are mirrored into native DSH turns and steps. Long external turns open immediately, then append assistant text, reasoning and tool steps as they arrive without duplicates or premature completion.
+- **Background task notices.** Running and completed OpenCode background shell jobs are recognized from tool metadata and synthetic completion messages. DSH shows running/completion notices and continues mirroring the automatic wake-up turn after a job finishes.
+- **Real-time lifecycle.** Native OpenCode events drive automatic import of new root sessions and synchronized removal of deleted sessions, with no DSH restart.
+- **Concurrent-write avoidance.** The mirror does not write alongside an active DSH Agent turn or ACP turn. It re-checks Agent state after network waits and immediately before writing, preventing native turn-number collisions.
 
-```sh
-dsh plugin --profile web add github:lilinfangrelax/dsh-acp-agents
-```
+## How It Works
 
-The package and repository are both `dsh-acp-agents` (plugin id stays `acp-agents`).
+The plugin is based on the MIT-licensed `dsh-acp-agents` project and keeps its ACP model routes and native shell. Actual OpenCode prompts do not use a separate ACP child process.
 
-Or clone first and install from a local path:
+1. Enumerate root sessions and history through the original OpenCode service HTTP API.
+2. Translate history into valid native DSH events and materialize it. Persist the mapping `ses_*` ↔ DSH Session UUID ↔ ACP session record.
+3. When DSH sends a message, `src/opencode/execution.js` posts the prompt to the original service used by the TUI. If the model changes, it first updates that same OpenCode session. It then polls messages and forwards incremental updates as ACP-style stream events to DSH.
+4. `src/opencode/mirror-worker.js` reads external OpenCode messages every ~1.5 seconds using a durable cursor. Settled turns are committed at complete turn boundaries; long live turns open a native DSH turn early and append steps in real time.
+5. A global SSE subscription to `/api/event` watches `session.created` and `session.deleted`. Startup, reconnect and a 60-second reconciliation also cover events that may be missed while a stream is disconnected.
 
-```sh
-git clone https://github.com/lilinfangrelax/dsh-acp-agents.git
-dsh plugin --profile web add file:/path/to/dsh-acp-agents
-```
+DSH auxiliary requests such as title generation, timeline summaries and compaction are answered locally on the DSH side. They do not consume OpenCode context or trigger local compaction of an OpenCode session.
 
-After installing or upgrading, **restart `dsh web`** and then reload the page: the host-side collection code only loads when the process starts, so a browser refresh alone will not pick up host changes. Once restarted, open **Settings → External agents (ACP)** and enable an agent that is already installed on the machine.
+## Live Import and Deletion
 
-## Using ACP in the native chat window
+### New sessions
 
-After enabling an agent such as Cursor Agent, reload the page:
+- A new root-session creation event enters the pending-import queue. OpenCode child sessions are not imported as top-level DSH sessions.
+- Empty sessions and sessions still generating their first turn are deferred. Once the first complete turn exists, the session is materialized automatically, attached to its matching workspace, given an ACP resume record and published as a native Session — typically within seconds.
+- No DSH restart is needed. SSE reconnect, startup and the once-per-minute reconciliation also discover any new root sessions missed by the event stream.
 
-1. Click the model seat at the bottom right of the composer. The seat summarises **Native/ACP · model · thinking depth (native) or permission (ACP)**.
-2. Opening it shows one column: **mode → agent → model → permission → more options (configOptions)**. Clicking any row opens a submenu; a choice returns you to the column. For native mode the column is **mode → model → thinking depth**, just like the native picker.
-3. The top right of the session header is a **read-only ACP session status** panel: agent name and version, protocol version, ACP session id, working directory, connection state, context usage and cumulative cost, current mode, plan progress, available commands, recent tools and compaction status. Route/model/permission/mode picking stays in the composer seat, so the two no longer overlap.
-4. Your message goes out as an ACP `session/prompt` and the answer streams into the current chat window as ordinary assistant messages; thinking is collapsed and tool activity shows up as activity rows.
-5. To switch back to DeepSeek, choose **Native** in the seat and pick a DeepSeek model; the ACP status panel disappears once the route switches back.
+### Deleted sessions
 
-The panel only shows fields the agent actually reported. All of these are **optional ACP notifications** and agents differ widely in what they emit, so unreported fields are collected into a collapsed **Not reported (N)** section at the bottom of the panel; expanding it lists each field with "This agent does not report it" instead of leaving a blank or inventing a default.
+- An authoritative OpenCode `session.deleted` event triggers a confirmation request. The session is considered deleted only when `GET /api/session/{ses_*}` returns **HTTP 404**. Network failures, timeouts, 5xx responses and empty responses never delete anything.
+- After confirmation the plugin cancels and evicts the DSH Agent, flushes and detaches the native Session, removes workspace/archive membership, the native log directory, projection cache, ACP record and mapping, then emits `api-session/removed` so desktop and mobile lists drop it too.
+- Only derived DSH data is cleaned. OpenCode has already deleted its source session; nothing in this plugin deletes an OpenCode session because of a DSH-side action.
 
-**New sessions remember your last choice**: the mode (native/ACP), the ACP agent/model/permission/mode parameters, and the native model and thinking depth are all stored as `lastSelection` in `$DSH_HOME/acp-agents/config.json`. Every new session reuses them; switching to another session or reopening an old one does not overwrite that session's own choice. Existing sessions still prefer their own route.
+## Data Locations
 
-Characteristics of an ACP session:
-
-- **Native session**: sidebar, titles, history and search all reuse the ordinary session.
-- **No Harness tools, no creation mode**: the external agent uses its own tools and context; Harness bash/read/skill/creation cards take no part.
-- **Permission / mode are per session**: a single session's adjustments live in Host memory; after a Host restart or when an old session is reopened they fall back to the agent card defaults, while new sessions reuse `lastSelection`.
-- **One process per ACP session**: processes are reclaimed by idle-connection count (5 kept by default, configurable via `maxIdleConnections`), least recently used first. A reclaimed session resumes the agent-side context with `session/resume` / `session/load` on the next message, and only falls back to a recap of the most recent visible turns when the agent does not support either.
-- **Independent context**: ACP does not write Harness tool records, and ACP's native context cannot be replayed token by token; once resumption succeeds no recap is sent.
-
-This is the Phase 1 shape: ACP no longer opens a separate workbench and all conversation happens in the native chat window. Letting ACP call Harness tools would need a separate MCP tool bridge.
-
-## Settings page
-
-Reload the page and open **Settings → External Agents (ACP)**:
-
-- **Detected on this machine**: built-in agents that resolve on `PATH`; click **Add** to connect one.
-- **Official ACP registry**: search by name. Installed entries show **Add**, `npx`/`uvx` entries show **Add (runs via npx)**, and pure-binary entries that are not installed ask you to install them first.
-- **Connected agents**: every card can
-  - toggle enabled (disabling immediately unregisters the subagent provider and model route; the current session has to switch back to DeepSeek);
-  - **test the connection**: really runs `initialize` + `session/new` and records the agent name, version, protocol version, model list and any error;
-  - choose a model (from the models the agent advertises after a successful test);
-  - edit command, arguments, environment variables, working directory and tool permission;
-  - set as default, or remove.
-- **Add manually**: for agents outside the registry, or ones needing custom launch arguments.
-
-## Subagent delegation
-
-The plugin exposes two tools to the model:
-
-| Tool | Purpose |
+| Data | Location |
 |---|---|
-| `acp_agents` | Lists configured external agents, whether each is enabled, whether its command resolves, and the last test result. |
-| `acp_delegate` | Hands a task to the given agent (omitting `agent` uses the default one). Returns a subagent id immediately; the final answer arrives later as a completion notice. |
+| Mapping, mirror cursor, background-job tracking state | `$DSH_HOME/opencode-native/sessions.json` |
+| ACP configuration and resume records | `$DSH_HOME/acp-agents/` |
+| DSH native mirror log | `$DSH_HOME/sessions/.../<dshSessionId>/session.v4.jsonl.zstd` |
+| DSH projection cache | `$DSH_HOME/storages/session_projcache/sessions/<dshSessionId>.json` |
+| Mirror diagnostic errors | `$DSH_HOME/opencode-native/mirror-errors.log` |
 
-`acp_delegate`'s `task` must be self-contained: the external agent cannot see the current conversation and only receives that text plus its own working directory. After it returns, **do not poll and do not re-issue**; the completion notice carries the final text.
+Original OpenCode data is never rewritten by this plugin. Sending messages still follows OpenCode's own permissions and model quotas. The original local OpenCode service owns the model catalog and authentication; the plugin does not duplicate your OpenCode login.
 
-## Built-in launch arguments
+## Interface
 
-| Agent | Command | Arguments |
-|---|---|---|
-| OpenCode | `opencode` | `acp` |
-| Gemini CLI | `gemini` | `--acp` |
-| Codex | `codex-acp` | — |
-| Claude Agent | `claude-agent-acp` | — |
-| Cursor Agent | `cursor-agent` | `acp` |
-| Qwen Code | `qwen` | `--acp --experimental-skills` |
-| GitHub Copilot | `copilot` | `--acp` |
-| Cline | `cline` | `--acp` |
-| Auggie CLI | `auggie` | `--acp` |
-| Kimi | `kimi` | `acp` |
-| Goose | `goose` | `acp` |
-| Factory Droid | `droid` | `exec --output-format acp-daemon` |
-| Amp | `amp-acp` | — |
-| Kiro CLI | `kiro-cli` | `acp --agent-engine=v3` |
-| Devin | `devin` | `acp` |
-| Junie | `junie` | `--acp=true` |
-| Mistral Vibe | `vibe-acp` | — |
-| DeepSeek Harness | `dsh` | `--profile acp` |
+The browser client `client.js` only registers a small trailing badge on sidebar session rows. It reads the same-origin `/plugin/dsh-opencode-native/sessions` endpoint, which returns only DSH Session IDs, and shows the dedicated icon for OpenCode native sessions. The current version has no separate settings page or input-box model picker, and does not add an `OC · ` title prefix.
 
-Remaining registry entries run through `npx -y <package> ...` or `uvx <package> ...`; entries distributed as plain binaries must be installed onto `PATH` before they can be added.
+## Optional Environment Variables
 
-## Launching on Windows
+| Variable | Effect |
+|---|---|
+| `DSH_OPENCODE_COMMAND` | Override the OpenCode executable path (used for ACP model-catalog/shell discovery) |
+| `DSH_OPENCODE_NATIVE_ONLY` | Comma-separated `ses_*` list limiting the first startup bootstrap pass; later SSE events still discover new root sessions |
+| `DSH_OPENCODE_NATIVE_BOOTSTRAP_LIMIT` | Maximum number of sessions materialized in the first startup pass; `0` or unset means unlimited |
 
-Node cannot `spawn` a `.cmd` directly. The plugin resolves the real launch command in this order:
+## Repository Layout
 
-1. `.exe` / native executable: launched directly.
-2. A `.cmd` shim generated by npm/pnpm: resolve the Node entry script inside the shim and launch that script with Harness's own Node.
-3. A sibling `.ps1` (as with `cursor-agent`): launch through Windows PowerShell with `-File`.
-4. Any other `.cmd`: fall back to PowerShell with single-quote escaping (arguments must not contain newlines).
+```text
+index.js              thin DSH Host entry -> src/index.js
+client.js             browser sidebar badge entry
+src/acp/              inherited ACP routes, model catalog and native shell
+src/opencode/         OpenCode service protocol, import, live mirror, background notices, lifecycle sync
+test/opencode/        tests for the new plugin modules
+test/                 inherited ACP tests and helpers
+docs/ARCHITECTURE.md  current architecture and data flows
+docs/archive/         historical upstream design drafts only
+```
 
-On POSIX, the resolved executable is spawned directly.
+## Development and Tests
 
-## Data and safety
+```sh
+npm test              # tests for this project's new modules
+npm run test:upstream # inherited ACP route/manager/client tests
+```
 
-- Config: `$DSH_HOME/acp-agents/config.json`; registry cache: `$DSH_HOME/acp-agents/registry.json`; resumable session mappings: `$DSH_HOME/acp-agents/sessions.json`.
-- Environment variables are stored **in plain text** in the config file; only put credentials there that you are willing to have on disk. `sessions.json` only records ACP session ids, agent ids, launch fingerprints, cwd and timestamps — never environment variables.
-- External agents run as the same system user that started Harness, with their own models, tools and login state.
-- The "auto allow" setting is the default for an agent card; the **Permission** step of the composer seat lets you choose auto allow/deny per session. Allowing picks the first `allow_once`/`allow_always`, denying answers `cancelled`. **On by default**; only connect agents you trust.
-- The client only declares text-prompt capability: it offers the agent no filesystem, terminal or authentication capabilities, so an agent cannot call back into Harness's file API over ACP. Non-text blocks such as images in a prompt are dropped.
-- Every ACP session keeps its own ACP process; at most `maxIdleConnections` idle sessions are kept (default 5, written to `config.json`; 0 releases the process after each turn), evicted least recently used first, and a running session is never reclaimed. Releasing an idle process does **not** send `session/close`, so the next `session/load` can resume it; a session is only truly closed when the Harness session is deleted, the agent configuration changes, or the agent is removed. Subagent delegation still uses one process per task. Neither supports MCP mounts or multiple workspaces.
-- The native chat window's ACP route lives under `/acp-agents/session` and authenticates with the web session cookie; the standalone `/acp-agents/workspace` API is an early experimental channel that the current UI no longer uses.
+The desktop profile installs the plugin as a `file:` copy. After editing source, reinstall the bundle to load the new code. Runtime data belongs to the user environment; do not replace the real `$DSH_HOME` with a test fixture.
 
-## Limitations
+## License
 
-- **Harness tools do not take part**: tools inside an ACP session are executed by the external agent itself; Harness bash/read/skill/creation mode are neither forwarded nor re-executed. Letting ACP call Harness tools would need a separate MCP tool bridge.
-- Text streams; thinking is collapsed; ACP tool activity shows as activity rows. Native tool cards (diffs, command output) are the next stage.
-- Image/file prompts are not forwarded yet; text only.
-- An ACP conversation's context is independent of the Harness session log. When the agent advertises `session/resume` or `session/load` the agent-side session is resumed (history replayed by `load` is not rendered twice); otherwise a recap is built from the most recent visible turns.
-- Resumption depends on the agent keeping its own sessions: some CLIs drop them on exit, in which case the plugin falls back to a new session and clears the stale mapping.
-- ACP authentication flows are not handled: log in to the agent in a terminal first (the connection test reports `Authentication required`).
-- The first `npx` run has to download and may exceed the connection test's 45-second timeout; test again once the download finishes.
-- The registry cache holds metadata only; binary distributions are not downloaded for you.
-- Some CLIs start slowly in ACP mode or wait silently for a login, so a test may time out; the error is shown on the card.
-
-## Files
-
-- `index.js` — Host entry: the `/acp-agents` routes (settings, detection, registry, session ACP routing) and the lifecycle of providers and tools.
-- `manager.js` — Config, registry, detection, subagent provider/tool/ACP model-route registration, connection tests, per-session ACP options and state aggregation.
-- `acp-client.js` — Dependency-free ACP client: NDJSON JSON-RPC, `initialize`, `session/new`, `session/resume` / `session/load`, `session/prompt`, `session/request_permission`, `session/cancel`, process cleanup, Windows launch planning; exposes both a one-shot runner and a persistent session handle.
-- `acp-options.js` — Extracts model/mode lists and permission options from ACP `configOptions`.
-- `chat-provider.js` — ACP as an LLM model route: model catalogue, per-session process reuse, LRU reclaim of idle connections, history deduplication after resumption, streaming mapping, model switching, cold-start recap, local handling of auxiliary requests.
-- `workspace.js` — Early experimental implementation of the standalone ACP channel; the current UI no longer uses it and it is kept for reference.
-- `catalog.js` — Built-in agent table, registry fetch and normalisation, candidate construction and `PATH` detection.
-- `store.js` — Atomic read/write and validation for `config.json` / `registry.json` / `sessions.json`.
-- `client.js` — Settings page (`settings.section`), the read-only ACP session status panel in the session header (`conversation.session.header.utilities`), and the native/ACP layered model seat at the bottom right of the composer (`conversation.input.model`).
-- `locale/*.json`, `icon.svg`, `cordis.patch.yml`, `package.json`.
-
-## Verification
-
-- `node test/run-tests.mjs`: in-process mock ACP agent covering handshake, streaming text, model switching, permission allow/deny, cancellation, empty-output diagnostics, missing commands, plus `session/load` resumption, `session/resume` preference, unknown-session fallback, load-replay suppression and `session/close` capability gating.
-- `node test/chat-provider-test.mjs`: a mock agent driven through the real LLM adapter path, covering provider publication, default model, text streaming, model discovery, cross-turn reuse, `set_config_option`, local handling of auxiliary requests, route teardown, and idle-connection LRU — resume-without-replaying-history after eviction, resumption across provider instances, no `session/close` on eviction, and closing a session exactly once.
-- `node test/manager-test.mjs`: config persistence under a temporary `DSH_HOME`, subagent provider/tool/LLM route registration and unregistration, reload, registry fetch, `listAgents` / `dispatch`, and per-session `applySession` (route + permission + mode) with `sessionState`; also covers `lastSelection` write/merge/reload, `restoreSession`, `maxIdleConnections` defaults and clamping, and `sessions.json` round-trip, the 500-record cap and "never persists env".
-- `node test/client-render-check.mjs`: React server-side rendering of the settings page and session header, validating the locale dictionaries (188 keys each in Chinese and English) and the `settings.section` / `conversation.session.header.utilities` / `conversation.input.model` registrations; the static preview of the model seat can be screenshotted with the same component in headless Chrome.
-- A real Cursor Agent has been exercised through the main-window model route: `acp-cursor-agent` shows up in the `ctx.llm` provider list, both the default model and `grok-4.7` stream back `pong`, `resolveCallConfig` validation passes, and the model catalogue comes from Cursor's `configOptions`.
-- The in-browser visuals of the session-header ACP settings and the composer model seat have not been screenshot-verified on a real page yet: the local `agent-browser-cli` Chrome extension was not connected, so the real page could not be driven. The model seat has been render-checked with the real component and mock data in headless Chrome; after reloading the web page the bottom-right seat of the composer should read `Native/ACP · model · thinking depth/permission`, and opening it shows one column plus submenus.
-
-The Host takes effect as soon as the plugin is installed/enabled; reload the web page once and the enabled external agents appear in the model picker.
+MIT. Based on the MIT-licensed ACP routing and session-client implementation in `lilinfangrelax/dsh-acp-agents`.

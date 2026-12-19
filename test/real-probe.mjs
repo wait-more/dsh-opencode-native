@@ -4,7 +4,7 @@
  * Not part of the shipped bundle; it exists so a real CLI can be checked
  * against the same client code the Host uses. */
 
-import { createAcpRunner } from '../acp-client.js';
+import { createAcpRunner } from '../src/acp/acp-client.js';
 import { createLocalSubprocess } from './local-subprocess.js';
 
 const [id, command, ...args] = process.argv.slice(2);

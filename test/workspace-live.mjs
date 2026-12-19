@@ -8,7 +8,7 @@
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { createAcpWorkspace } from '../workspace.js';
+import { createAcpWorkspace } from '../src/acp/workspace.js';
 import { createLocalSubprocess } from './local-subprocess.js';
 
 const dshHome = process.env.DSH_HOME ?? join(homedir(), '.dsh');

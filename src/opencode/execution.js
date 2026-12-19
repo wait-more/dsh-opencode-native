@@ -7,9 +7,9 @@
  * observes the same session's messages.
  */
 
-import { readOpenCodeService } from './opencode-source.js'
-import { newMessagesAfterCursor } from './opencode-mirror.js'
-import { backgroundRunningHint, runningBackgroundJobsFromMessage } from './opencode-background.js'
+import { readOpenCodeService } from './source.js'
+import { newMessagesAfterCursor } from './mirror.js'
+import { backgroundRunningHint, runningBackgroundJobsFromMessage } from './background.js'
 
 const sleep = (ms, signal) => new Promise((resolve, reject) => {
   if (signal?.aborted) return reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))

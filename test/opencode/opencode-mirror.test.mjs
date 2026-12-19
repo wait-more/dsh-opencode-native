@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { advanceCursor, canMirrorExternally, isSettledExternalMessage, newMessagesAfterCursor } from '../opencode-mirror.js'
+import { advanceCursor, canMirrorExternally, isSettledExternalMessage, newMessagesAfterCursor } from '../../src/opencode/mirror.js'
 
 test('newMessagesAfterCursor returns chronological messages newer than cursor', () => {
   const newestFirst = [{ id: 'm3' }, { id: 'm2' }, { id: 'm1' }, { id: 'm0' }]

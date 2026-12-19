@@ -8,7 +8,7 @@ import {
   createOpenCodeClient,
   openCodeServicePath,
   openCodeSessionSummary,
-} from '../opencode-source.js'
+} from '../../src/opencode/source.js'
 import {
   acpRecordFor,
   dshSessionIdFor,
@@ -16,7 +16,7 @@ import {
   mergeDiscovered,
   normalizeMapping,
   saveSessionMap,
-} from '../session-map.js'
+} from '../../src/opencode/session-map.js'
 
 test('service descriptor path is under the local OpenCode state directory', () => {
   assert.match(openCodeServicePath({ USERPROFILE: 'C:\\Users\\demo' }), /demo[\\/]\.local[\\/]state[\\/]opencode[\\/]service\.json$/)

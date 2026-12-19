@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { translateOpenCodeMessages } from '../native-materialize.js'
+import { translateOpenCodeMessages } from '../../src/opencode/native-materialize.js'
 
 const valid = (events) => {
   const firstSurface = events.findIndex(([, data, opts]) => opts && opts.surfaceOp === 'append')

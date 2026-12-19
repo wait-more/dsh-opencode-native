@@ -5,8 +5,8 @@ import {
   backgroundJobIdOf,
   backgroundRunningHint,
   runningBackgroundJobsFromMessage,
-} from '../opencode-background.js'
-import { translateOpenCodeMessages } from '../native-materialize.js'
+} from '../../src/opencode/background.js'
+import { translateOpenCodeMessages } from '../../src/opencode/native-materialize.js'
 
 const jobId = 'sh_28e7c71a4001zntpfbLLD3pw90'
 const runningMessage = {

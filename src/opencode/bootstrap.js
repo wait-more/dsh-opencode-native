@@ -7,11 +7,11 @@ import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
-import { createOpenCodeClient, openCodeSessionSummary, readOpenCodeService } from './opencode-source.js'
+import { createOpenCodeClient, openCodeSessionSummary, readOpenCodeService } from './source.js'
 import { mergeDiscovered, loadSessionMap, saveSessionMap, acpRecordFor } from './session-map.js'
-import { openCodeDisplayTitle } from './opencode-label.js'
+import { openCodeDisplayTitle } from './label.js'
 import { materializeNativeSession } from './native-materialize.js'
-import { loadConfig, saveConfig, normalizeAgent, loadSessionRecords, saveSessionRecords, writeJsonFile, configPath, sessionStorePath } from './store.js'
+import { loadConfig, saveConfig, normalizeAgent, loadSessionRecords, saveSessionRecords, writeJsonFile, configPath, sessionStorePath } from '../acp/store.js'
 
 export const OPEN_CODE_AGENT_ID = 'opencode'
 export const OPEN_CODE_PROVIDER = `acp-${OPEN_CODE_AGENT_ID}`

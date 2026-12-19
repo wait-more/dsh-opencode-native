@@ -9,7 +9,7 @@ import { existsSync } from 'node:fs'
 import { readdir, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
-import { loadSessionRecords, saveSessionRecords } from './store.js'
+import { loadSessionRecords, saveSessionRecords } from '../acp/store.js'
 
 /** A source session is deleted only on an explicit 404 from GET /session/{id}. */
 export async function confirmOpenCodeDeleted(client, openCodeSessionId) {

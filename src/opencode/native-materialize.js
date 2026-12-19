@@ -6,7 +6,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { backgroundCompletionHint, backgroundJobIdOf, backgroundRunningHint, runningBackgroundJobsFromMessage } from './opencode-background.js'
+import { backgroundCompletionHint, backgroundJobIdOf, backgroundRunningHint, runningBackgroundJobsFromMessage } from './background.js'
 
 function textPart(part) {
   if (!part) return ''

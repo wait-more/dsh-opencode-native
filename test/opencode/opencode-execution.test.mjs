@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { resolveOpenCodeModel, runOpenCodeOriginalTurn } from '../opencode-execution.js'
+import { resolveOpenCodeModel, runOpenCodeOriginalTurn } from '../../src/opencode/execution.js'
 
 const response = (body) => ({ ok: true, status: 200, async text() { return JSON.stringify(body) } })
 

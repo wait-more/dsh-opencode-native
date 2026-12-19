@@ -3,9 +3,9 @@ import assert from 'node:assert/strict'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createMirrorWorker } from '../opencode-mirror-worker.js'
-import { loadSessionMap, saveSessionMap } from '../session-map.js'
-import { notifyAcpTurnSettled, notifyAcpTurnStarted } from '../mirror-events.js'
+import { createMirrorWorker } from '../../src/opencode/mirror-worker.js'
+import { loadSessionMap, saveSessionMap } from '../../src/opencode/session-map.js'
+import { notifyAcpTurnSettled, notifyAcpTurnStarted } from '../../src/mirror-events.js'
 
 test('mirror worker appends settled external messages and advances durable cursor', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'oc-native-mirror-'))

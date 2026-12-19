@@ -1,6 +1,6 @@
 /* Subscribe to OpenCode's native event bus for authoritative session deletion. */
 
-import { readOpenCodeService } from './opencode-source.js'
+import { readOpenCodeService } from './source.js'
 
 /** Parse one SSE block into its event name, payload, and session id (when present). */
 export function parseSseBlock(block) {

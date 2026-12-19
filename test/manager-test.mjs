@@ -10,7 +10,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createAcpManager } from '../manager.js';
+import { createAcpManager } from '../src/acp/manager.js';
 import {
   DEFAULT_MAX_IDLE_CONNECTIONS,
   configPath,
@@ -19,7 +19,7 @@ import {
   normalizeMaxIdleConnections,
   normalizeSessionRecord,
   saveSessionRecords,
-} from '../store.js';
+} from '../src/acp/store.js';
 import { createLocalSubprocess } from './local-subprocess.js';
 
 const here = dirname(fileURLToPath(import.meta.url));

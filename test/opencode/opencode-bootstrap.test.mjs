@@ -4,9 +4,9 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { bootstrapOpenCodeNative, openCodeAgentRecord, acpSnapshotKey, OPEN_CODE_PROVIDER } from '../opencode-bootstrap.js'
-import { loadSessionRecords } from '../store.js'
-import { dshSessionIdFor } from '../session-map.js'
+import { bootstrapOpenCodeNative, openCodeAgentRecord, acpSnapshotKey, OPEN_CODE_PROVIDER } from '../../src/opencode/bootstrap.js'
+import { loadSessionRecords } from '../../src/acp/store.js'
+import { dshSessionIdFor } from '../../src/opencode/session-map.js'
 
 async function withHome(fn) {
   const dir = await mkdtemp(join(tmpdir(), 'oc-native-bootstrap-'))

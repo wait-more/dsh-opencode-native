@@ -20,8 +20,8 @@ import { createHash } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { openAcpChatSession } from './acp-client.js';
-import { notifyAcpTurnStarted, notifyAcpTurnSettled } from './mirror-events.js';
-import { runOpenCodeOriginalTurn } from './opencode-execution.js';
+import { notifyAcpTurnStarted, notifyAcpTurnSettled } from '../mirror-events.js';
+import { runOpenCodeOriginalTurn } from '../opencode/execution.js';
 
 const CONTEXT_WINDOW = 200_000;
 const DEFAULT_MODEL = 'default';

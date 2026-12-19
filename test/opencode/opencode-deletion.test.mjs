@@ -3,10 +3,10 @@ import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, writeFile, rm, access } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { parseSseBlock, streamOpenCodeEvents } from '../opencode-events.js'
-import { confirmOpenCodeDeleted, deleteNativeSession } from '../opencode-deletion.js'
-import { createMirrorWorker } from '../opencode-mirror-worker.js'
-import { loadSessionMap, saveSessionMap } from '../session-map.js'
+import { parseSseBlock, streamOpenCodeEvents } from '../../src/opencode/events.js'
+import { confirmOpenCodeDeleted, deleteNativeSession } from '../../src/opencode/deletion.js'
+import { createMirrorWorker } from '../../src/opencode/mirror-worker.js'
+import { loadSessionMap, saveSessionMap } from '../../src/opencode/session-map.js'
 
 test('SSE parser reads authoritative session.deleted payload across chunk boundaries', async () => {
   const payload = { type: 'session.deleted', data: { sessionID: 'ses_gone' }, durable: { seq: 1 } }
