@@ -9,6 +9,9 @@ import { advanceCursor, canMirrorExternally, newMessagesAfterCursor } from './op
 import { translateOpenCodeMessages } from './native-materialize.js'
 import { subscribeAcpTurns } from './mirror-events.js'
 import { backgroundCompletionHint, backgroundJobIdOf, backgroundRunningHint, runningBackgroundJobsFromMessage } from './opencode-background.js'
+import { streamOpenCodeEvents } from './opencode-events.js'
+import { confirmOpenCodeDeleted, deleteNativeSession } from './opencode-deletion.js'
+import { bootstrapOpenCodeNative } from './opencode-bootstrap.js'
 
 const TURN_TYPES = new Set(['turn/start', 'turn/end', 'step/start', 'step/end', 'system/message', 'assistant/message', 'tool/call', 'tool/result'])
 
@@ -240,10 +243,21 @@ export function createMirrorWorker({
   finishTurn = appendExternalTurnFinish,
   appendStep = appendExternalStep,
   closeOpenTurn = closeExternalOpenTurn,
+  deleteNative = deleteNativeSession,
+  eventSource = streamOpenCodeEvents,
+  importSession = (context, openCodeSessionId, options) => bootstrapOpenCodeNative(context, { ...options, only: [openCodeSessionId], limit: 1 }),
+  reconcileIntervalMs = 60000,
+  eventRetryMs = 3000,
+  pendingImportRetryMs = 2000,
 }) {
   let timer = null
   let running = false
   let disposed = false
+  let eventAbort = null
+  let reconcileRequested = true
+  let lastReconcile = 0
+  const pendingDeletions = new Set()
+  const pendingImports = new Map()
   const liveSessions = new Map()
   const acpActive = new Set()
   const skipDshTurn = new Map()
@@ -257,12 +271,110 @@ export function createMirrorWorker({
     }
   })
 
+  async function removeMirroredSession(map, ocId, mapping) {
+    const dshId = mapping.dshSessionId
+    // Drop our own live mirror handle first; deleteNativeSession then safely
+    // cancels/evicts an idle or running DSH Agent and detaches the Session.
+    releaseLiveSession(dshId, liveSessions)
+    acpActive.delete(dshId)
+    skipDshTurn.delete(dshId)
+    pendingDeletions.delete(ocId)
+    pendingImports.delete(ocId)
+    await deleteNative(ctx, mapping, { env, logger })
+    map.delete(ocId)
+    logger.info?.(`[opencode-native] OpenCode session deleted; removed DSH mirror ${ocId} -> ${dshId}`)
+  }
+
+  async function runEventLoop() {
+    while (!disposed) {
+      const ac = new AbortController()
+      eventAbort = ac
+      reconcileRequested = true
+      try {
+        for await (const event of eventSource({ signal: ac.signal, env })) {
+          if (!event || !event.sessionID) continue
+          if (event.type === 'session.deleted') pendingDeletions.add(event.sessionID)
+          else if (event.type === 'session.created' && !event.parentID) pendingImports.set(event.sessionID, 0)
+        }
+      } catch (error) {
+        if (!disposed && !ac.signal.aborted) logger.warn?.(`[opencode-native] event stream disconnected: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      if (disposed) break
+      reconcileRequested = true
+      await sleep(eventRetryMs)
+    }
+  }
+
   async function tick() {
     if (running || disposed) return
     running = true
     try {
       let map = await loadSessionMap(mapFile, env)
       let dirty = false
+      if (typeof client.getSession === 'function' && (reconcileRequested || Date.now() - lastReconcile >= reconcileIntervalMs)) {
+        reconcileRequested = false
+        lastReconcile = Date.now()
+        if (typeof client.listRootSessions === 'function') {
+          try {
+            const roots = await client.listRootSessions()
+            for (const root of roots || []) {
+              if (!root || typeof root.id !== 'string') continue
+              const existing = map.get(root.id)
+              if (!existing || existing.status === 'pending') pendingImports.set(root.id, 0)
+            }
+          } catch (error) {
+            reconcileRequested = true
+            logger.warn?.(`[opencode-native] session discovery reconciliation deferred: ${error instanceof Error ? error.message : String(error)}`)
+          }
+        }
+        for (const [ocId, mapping] of [...map]) {
+          if (!mapping || (mapping.status !== 'active' && mapping.status !== 'pending')) continue
+          try {
+            const check = await confirmOpenCodeDeleted(client, ocId)
+            if (check.confirmed) { await removeMirroredSession(map, ocId, mapping); dirty = true }
+            else if (check.error) logger.warn?.(`[opencode-native] deletion reconciliation deferred for ${ocId}: ${check.error instanceof Error ? check.error.message : String(check.error)}`)
+          } catch (error) { logger.warn?.(`[opencode-native] deletion cleanup ${ocId} failed: ${error instanceof Error ? error.message : String(error)}`) }
+        }
+      }
+      for (const ocId of [...pendingDeletions]) {
+        const mapping = map.get(ocId)
+        pendingDeletions.delete(ocId)
+        if (!mapping || (mapping.status !== 'active' && mapping.status !== 'pending')) continue
+        try {
+          const check = await confirmOpenCodeDeleted(client, ocId)
+          if (check.confirmed) { await removeMirroredSession(map, ocId, mapping); dirty = true }
+          else if (check.error) { reconcileRequested = true; logger.warn?.(`[opencode-native] deletion event for ${ocId} not confirmed yet: ${check.error instanceof Error ? check.error.message : String(check.error)}`) }
+        } catch (error) { logger.warn?.(`[opencode-native] deletion cleanup ${ocId} failed: ${error instanceof Error ? error.message : String(error)}`) }
+      }
+      if (typeof importSession === 'function' && typeof client.getRecentMessages === 'function') {
+        for (const [ocId, due] of [...pendingImports]) {
+          if (disposed || due > Date.now() || pendingDeletions.has(ocId)) continue
+          const existing = map.get(ocId)
+          if (existing && existing.status === 'active') { pendingImports.delete(ocId); continue }
+          try {
+            // A newly created OpenCode session is often empty or still streaming
+            // its first answer. Wait for one complete turn boundary, then
+            // materialize the whole snapshot and switch to live mirroring.
+            const recent = await client.getRecentMessages(ocId, { limit: 20 })
+            const ready = advanceCursor(recent, null).messages
+            if (!Array.isArray(ready) || ready.length === 0) { pendingImports.set(ocId, Date.now() + pendingImportRetryMs); continue }
+            if (dirty) { await saveSessionMap(map, mapFile, env); dirty = false }
+            const result = await importSession(ctx, ocId, { client, env, logger })
+            map = await loadSessionMap(mapFile, env)
+            const state = map.get(ocId)
+            if (state && state.status === 'active') {
+              pendingImports.delete(ocId)
+              logger.info?.(`[opencode-native] imported new OpenCode session ${ocId} -> ${state.dshSessionId}`)
+            } else pendingImports.set(ocId, Date.now() + pendingImportRetryMs)
+          } catch (error) {
+            if (error && error.status === 404) { pendingImports.delete(ocId); pendingDeletions.add(ocId) }
+            else {
+              pendingImports.set(ocId, Date.now() + pendingImportRetryMs)
+              logger.warn?.(`[opencode-native] new-session import ${ocId} deferred: ${error instanceof Error ? error.message : String(error)}`)
+            }
+          }
+        }
+      }
       for (const [ocId, mapping] of map) {
         if (!mapping || mapping.status !== 'active') continue
         const dshId = mapping.dshSessionId
@@ -428,6 +540,7 @@ export function createMirrorWorker({
       if (timer !== null || disposed) return
       timer = setInterval(() => { void tick() }, intervalMs)
       timer.unref?.()
+      void runEventLoop()
       void tick()
     },
     stop() {
@@ -435,6 +548,7 @@ export function createMirrorWorker({
       if (timer !== null) clearInterval(timer)
       timer = null
       unsubscribe()
+      try { eventAbort?.abort() } catch { /* ignore */ }
       for (const id of [...liveSessions.keys()]) releaseLiveSession(id, liveSessions)
     },
   }

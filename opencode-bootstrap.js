@@ -183,7 +183,16 @@ export async function bootstrapOpenCodeNative(ctx, options = {}) {
       } else {
         const newestFirst = typeof client.fetchAllMessages === 'function' ? await client.fetchAllMessages(summary.openCodeSessionId) : []
         const chronological = newestFirst.slice().reverse()
-        if (chronological.length === 0) throw new Error('OpenCode session has no messages')
+        if (chronological.length === 0) {
+          mapping.status = 'pending'
+          delete mapping.error
+          results.deferred += 1
+          if (!options.noPersistPerItem) {
+            await saveSessionMap(map, options.mapFile, env)
+            await saveSessionRecords(acpRecords)
+          }
+          continue
+        }
         await materialize({
           dshSessionId: mapping.dshSessionId,
           messages: chronological,

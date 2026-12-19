@@ -8,6 +8,15 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
+export class OpenCodeHttpError extends Error {
+  constructor(status, path) {
+    super(`OpenCode GET ${path} failed: HTTP ${status}`)
+    this.name = 'OpenCodeHttpError'
+    this.status = status
+    this.path = path
+  }
+}
+
 export function openCodeServicePath(env = process.env) {
   return join(env.USERPROFILE || homedir(), '.local', 'state', 'opencode', 'service.json');
 }
@@ -39,6 +48,7 @@ export function createOpenCodeClient(service, options = {}) {
     let body
     try { body = JSON.parse(text) } catch { body = null }
     if (!response.ok || body === null) {
+      if (response.status === 404) throw new OpenCodeHttpError(response.status, path)
       throw new Error(`OpenCode GET ${path} failed: HTTP ${response.status}`)
     }
     return body
