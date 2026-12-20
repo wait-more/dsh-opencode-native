@@ -53,11 +53,12 @@ git+https://github.com/wait-more/dsh-opencode-native.git
 
 The plugin is based on the MIT-licensed `dsh-acp-agents` project and keeps its ACP model routes and native shell. Actual OpenCode prompts do not use a separate ACP child process.
 
-1. Enumerate root sessions and history through the original OpenCode service HTTP API.
-2. Translate history into valid native DSH events and materialize it. Persist the mapping `ses_*` ↔ DSH Session UUID ↔ ACP session record.
-3. When DSH sends a message, `src/opencode/execution.js` posts the prompt to the original service used by the TUI. If the model changes, it first updates that same OpenCode session. It then polls messages and forwards incremental updates as ACP-style stream events to DSH.
-4. `src/opencode/mirror-worker.js` reads external OpenCode messages every ~1.5 seconds using a durable cursor. Settled turns are committed at complete turn boundaries; long live turns open a native DSH turn early and append steps in real time.
-5. A global SSE subscription to `/api/event` watches `session.created` and `session.deleted`. Startup, reconnect and a 60-second reconciliation also cover events that may be missed while a stream is disconnected.
+1. On startup the plugin first enumerates OpenCode roots quickly through the original HTTP API. Sessions without a native mirror become `hydrating` and are listed immediately with title and workspace in the floating “Importing OpenCode” panel; a background queue then fetches full history and materializes one session at a time, removing its pending row and publishing it as a native DSH Session.
+2. Clicking a pending session promotes it to the front of the queue and, when possible, aborts the current history fetch. Once ready, the corresponding native Session opens automatically. History is still fetched completely per session because the DSH native log is an append-only timeline and must not be polluted with fake placeholder turns.
+3. Translate history into valid native DSH events and materialize it. Persist the mapping `ses_*` ↔ DSH Session UUID ↔ ACP session record.
+4. When DSH sends a message, `src/opencode/execution.js` posts the prompt to the original service used by the TUI. If the model changes, it first updates that same OpenCode session. It then polls messages and forwards incremental updates as ACP-style stream events to DSH.
+5. `src/opencode/mirror-worker.js` reads external OpenCode messages every ~1.5 seconds using a durable cursor. Settled turns are committed at complete turn boundaries; long live turns open a native DSH turn early and append steps in real time.
+6. A global SSE subscription to `/api/event` watches `session.created` and `session.deleted`. Startup, reconnect and a 60-second reconciliation also cover events that may be missed while a stream is disconnected.
 
 DSH auxiliary requests such as title generation, timeline summaries and compaction are answered locally on the DSH side. They do not consume OpenCode context or trigger local compaction of an OpenCode session.
 
@@ -91,15 +92,17 @@ Original OpenCode data is never rewritten by this plugin. Sending messages still
 
 ## Interface
 
-The browser client `client.js` registers two surfaces: a small trailing badge on sidebar session rows (showing the dedicated icon for OpenCode native sessions), and an `OpenCode 会话` creation option in the official `conversation.hero.options` list on the New Session row, right-aligned by the host together with other plugin options. The component only sets its own styles and `order`; it does not modify the parent container, host styles or other plugins' entries. The badge only reads the same-origin `/plugin/dsh-opencode-native/sessions` endpoint. The option posts to the same-origin `/plugin/dsh-opencode-native/new-session-intent` endpoint to switch the current blank draft's intent and model route. The current version has no separate settings page or input-box model picker, and does not add an `OC · ` title prefix.
+The browser client `client.js` registers three surfaces: a small trailing badge on sidebar session rows (showing the dedicated icon for OpenCode native sessions), an `OpenCode 会话` creation option in the official `conversation.hero.options` list on the New Session row, and a floating “Importing OpenCode sessions” pending panel in `shell.overlay`. DSH's sidebar exposes no official slot for inserting placeholder rows into the native workspace list, so pending rows use a separate overlay instead of fake native Sessions. The panel sorts by latest OpenCode update time and shows only the five most recent rows by default; when more exist, an “Expand all” control reveals the full list inside a fixed-height scroll area. Clicking a pending row calls same-origin `/plugin/dsh-opencode-native/import-priority`; once ready, `uiWorkspace.openSession` opens it. The pending panel and badges read same-origin `/plugin/dsh-opencode-native/sessions`; the new-session option calls same-origin `/plugin/dsh-opencode-native/new-session-intent`. The current version has no separate settings page or input-box model picker, and does not add an `OC · ` title prefix.
 
 ## Optional Environment Variables
 
 | Variable | Effect |
 |---|---|
 | `DSH_OPENCODE_COMMAND` | Override the OpenCode executable path (used for ACP model-catalog/shell discovery) |
+| `DSH_OPENCODE_NATIVE_EAGER` | Set to `1` to disable lazy loading and restore the startup full serial materialization pass |
 | `DSH_OPENCODE_NATIVE_ONLY` | Comma-separated `ses_*` list limiting the first startup bootstrap pass; later SSE events still discover new root sessions |
 | `DSH_OPENCODE_NATIVE_BOOTSTRAP_LIMIT` | Maximum number of sessions materialized in the first startup pass; `0` or unset means unlimited |
+| `DSH_OPENCODE_NATIVE_KEEP_MIRRORS` | Set to `1` so temporarily disabling the plugin does not hide/archive OpenCode mirror rows |
 
 ## Repository Layout
 

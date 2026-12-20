@@ -104,6 +104,84 @@ async function ensureOpenCodeTitleMarker(ctx, mapping, summary, logger) {
   }
 }
 
+function listedSummaryTitle(item) {
+  const value = item?.projections?.values?.title
+  return typeof value === 'string' ? value : ''
+}
+
+/**
+ * Coalesce startup UI publications into throttled full-list reads. Polling the
+ * whole Session list once per imported mapping made large libraries O(n²).
+ */
+function createStartupPublisher(ctx, { logger, isCancelled = () => false, minIntervalMs = 1500, pollMs = 200 } = {}) {
+  const pending = new Map()
+  let lastListAt = 0
+  const controller = () => (ctx && typeof ctx.get === 'function' ? ctx.get('sessionController') : null)
+
+  async function readList() {
+    const sc = controller()
+    if (!sc || typeof sc.list !== 'function') return null
+    try {
+      const listed = await sc.list({}, AbortSignal.timeout(30000))
+      lastListAt = Date.now()
+      return Array.isArray(listed?.items) ? listed.items : []
+    } catch {
+      lastListAt = Date.now()
+      return null
+    }
+  }
+
+  function emitMatching(items, { allowStale = false } = {}) {
+    let emitted = 0
+    for (const mapping of pending.values()) {
+      if (isCancelled()) return emitted
+      const item = items.find((row) => row && String(row.sessionId) === mapping.dshSessionId)
+      if (!item) continue
+      const desired = openCodeDisplayTitle(mapping.title)
+      if (!allowStale && desired && listedSummaryTitle(item) !== desired) continue
+      ctx.emit('api-session/added', item)
+      pending.delete(mapping.openCodeSessionId)
+      emitted += 1
+    }
+    return emitted
+  }
+
+  return {
+    add(mapping) { pending.set(mapping.openCodeSessionId, mapping) },
+    /** Non-forced flush is rate-limited so quick sessions coalesce into one list read. */
+    async flush(force = false) {
+      if (pending.size === 0 || isCancelled()) return
+      if (!force && Date.now() - lastListAt < minIntervalMs) return
+      const items = await readList()
+      if (items) emitMatching(items)
+    },
+    async finish({ attempts = 25 } = {}) {
+      for (let attempt = 0; attempt < attempts && pending.size > 0 && !isCancelled(); attempt += 1) {
+        const items = await readList()
+        if (items) emitMatching(items)
+        if (pending.size > 0) await wait(pollMs)
+      }
+      if (pending.size > 0 && !isCancelled()) {
+        const items = await readList()
+        if (items) emitMatching(items, { allowStale: true })
+      }
+    },
+    /** Re-emit every active row once at the end to cover events sent before the client connected. */
+    async republishAll(map) {
+      if (isCancelled()) return
+      const items = await readList()
+      if (!items) return
+      for (const mapping of map.values()) {
+        if (isCancelled()) return
+        if (!mapping || mapping.status !== 'active' || mapping.mirrorHidden) continue
+        const item = items.find((row) => row && String(row.sessionId) === mapping.dshSessionId)
+        if (item) ctx.emit('api-session/added', item)
+      }
+    },
+    get size() { return pending.size },
+  }
+}
+
 export async function ensureOpenCodeAgent() {
   const config = await loadConfig()
   let agent = config.agents.find((entry) => entry.id === OPEN_CODE_AGENT_ID)
@@ -116,7 +194,7 @@ export async function ensureOpenCodeAgent() {
   return agent
 }
 
-function sessionDirExists(dshSessionId, env = process.env) {
+export function sessionDirExists(dshSessionId, env = process.env) {
   const root = join(env.DSH_HOME || join(env.USERPROFILE || homedir(), '.dsh'), 'sessions')
   if (!existsSync(root)) return false
   const stack = [root]
@@ -156,11 +234,24 @@ export async function bootstrapOpenCodeNative(ctx, options = {}) {
   const results = { discovered: summaries.length, materialized: 0, reused: 0, restored: 0, failed: 0, deferred: 0 }
   const limit = Number.isInteger(options.limit) ? options.limit : summaries.length
   const only = options.only ? new Set(options.only) : null
+  const externalCancelled = typeof options.isCancelled === 'function' ? options.isCancelled : () => false
+  const signal = options.signal
+  const isCancelled = () => externalCancelled() || Boolean(signal && signal.aborted)
+  const publisher = ctx && !options.noPublish
+    ? createStartupPublisher(ctx, {
+      logger,
+      isCancelled,
+      minIntervalMs: options.publishMinIntervalMs,
+      pollMs: options.publishDelayMs,
+    })
+    : null
   let processed = 0
 
   for (const summary of summaries) {
+    if (isCancelled()) break
     const mapping = map.get(summary.openCodeSessionId)
     if (!mapping) continue
+    let materializedNow = false
     mapping.agentId = agent.id
     if (only && !only.has(summary.openCodeSessionId)) continue
     if (processed >= limit) { results.deferred += 1; continue }
@@ -183,7 +274,8 @@ export async function bootstrapOpenCodeNative(ctx, options = {}) {
           // Existing materialization predating the mirror cursor: anchor at the
           // current OpenCode tail so history already rendered in DSH is never
           // mirrored a second time.
-          const tail = typeof client.getRecentMessages === 'function' ? await client.getRecentMessages(summary.openCodeSessionId, { limit: 1 }) : []
+          const tail = typeof client.getRecentMessages === 'function' ? await client.getRecentMessages(summary.openCodeSessionId, { limit: 1, ...(signal ? { signal } : {}) }) : []
+          if (isCancelled()) break
           if (tail && tail[0] && tail[0].id) {
             mapping.lastMirroredMessageId = tail[0].id
             mapping.lastMirroredAt = tail[0].time && Number.isFinite(tail[0].time.created) ? tail[0].time.created : Date.now()
@@ -191,7 +283,8 @@ export async function bootstrapOpenCodeNative(ctx, options = {}) {
         }
         results.reused += 1
       } else {
-        const newestFirst = typeof client.fetchAllMessages === 'function' ? await client.fetchAllMessages(summary.openCodeSessionId) : []
+        const newestFirst = typeof client.fetchAllMessages === 'function' ? await client.fetchAllMessages(summary.openCodeSessionId, signal ? { signal } : undefined) : []
+        if (isCancelled()) break
         const chronological = newestFirst.slice().reverse()
         if (chronological.length === 0) {
           mapping.status = 'pending'
@@ -210,8 +303,10 @@ export async function bootstrapOpenCodeNative(ctx, options = {}) {
           cwd: summary.cwd || mapping.cwd,
           ...(summary.createdAt ? { createdAt: summary.createdAt } : {}),
           provider: OPEN_CODE_PROVIDER,
-model: summary.model ? { provider: OPEN_CODE_PROVIDER, model: `${summary.model.providerID || 'opencode'}/${summary.model.id}` } : undefined,
+          model: summary.model ? { provider: OPEN_CODE_PROVIDER, model: `${summary.model.providerID || 'opencode'}/${summary.model.id}` } : undefined,
         })
+        if (isCancelled()) break
+        materializedNow = true
         mapping.status = 'active'
         delete mapping.error
         delete mapping.mirrorHidden
@@ -251,28 +346,24 @@ model: summary.model ? { provider: OPEN_CODE_PROVIDER, model: `${summary.model.p
           logger.warn?.(`[opencode-native] workspace attach ${mapping.openCodeSessionId}: ${error instanceof Error ? error.message : String(error)}`)
         }
       }
-      if (mapping.status === 'active' && ctx && !options.noTitleMarker) {
+      if (mapping.status === 'active' && ctx && !options.noTitleMarker && !materializedNow) {
         try { await ensureOpenCodeTitleMarker(ctx, mapping, summary, logger) } catch (error) {
           logger.warn?.(`[opencode-native] title marker ${mapping.openCodeSessionId}: ${error instanceof Error ? error.message : String(error)}`)
         }
       }
-      if (mapping.status === 'active' && ctx && !options.noPublish) {
-        try {
-          const sc = typeof ctx.get === 'function' ? ctx.get('sessionController') : null
-          if (sc && typeof sc.list === 'function') {
-            const listed = await sc.list({}, AbortSignal.timeout(30000))
-            const item = Array.isArray(listed && listed.items) ? listed.items.find((row) => row && String(row.sessionId) === mapping.dshSessionId) : null
-            if (item) ctx.emit('api-session/added', item)
-          }
-        } catch { /* listing visibility is best-effort; persisted session remains */ }
+      if (mapping.status === 'active' && publisher) {
+        publisher.add(mapping)
+        await publisher.flush()
       }
     } catch (error) {
+      if (isCancelled()) break
       mapping.status = 'error'
       mapping.error = error instanceof Error ? error.message : String(error)
       results.failed += 1
       logger.warn?.(`[opencode-native] ${summary.openCodeSessionId}: ${mapping.error}`)
     }
     map.set(summary.openCodeSessionId, mapping)
+    if (isCancelled()) break
     if (!options.noPersistPerItem) {
       // Keep progress durable per session: a later large/failing history must
       // not hide the mappings and ACP resume records already materialized.
@@ -280,7 +371,12 @@ model: summary.model ? { provider: OPEN_CODE_PROVIDER, model: `${summary.model.p
       await saveSessionRecords(acpRecords)
     }
   }
+  if (isCancelled()) return { results, map, agent, acpRecords }
   await saveSessionMap(map, options.mapFile, env)
   await saveSessionRecords(acpRecords)
+  if (publisher) {
+    await publisher.finish({ attempts: options.publishAttempts })
+    await publisher.republishAll(map)
+  }
   return { results, map, agent, acpRecords }
 }

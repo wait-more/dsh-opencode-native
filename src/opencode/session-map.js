@@ -41,7 +41,7 @@ export function normalizeMapping(value) {
   const title = typeof value.title === 'string' ? value.title : ''
   const updatedAt = Number.isFinite(Number(value.updatedAt)) ? Number(value.updatedAt) : 0
   const createdAt = Number.isFinite(Number(value.createdAt)) ? Number(value.createdAt) : null
-  const status = ['pending', 'active', 'error'].includes(value.status) ? value.status : 'pending'
+  const status = ['pending', 'hydrating', 'active', 'error'].includes(value.status) ? value.status : 'pending'
   const error = typeof value.error === 'string' ? value.error.slice(0, 1000) : undefined
   const lastMirroredMessageId = text(value.lastMirroredMessageId)
   const lastMirroredAt = Number.isFinite(Number(value.lastMirroredAt)) ? Number(value.lastMirroredAt) : 0

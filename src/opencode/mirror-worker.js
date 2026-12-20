@@ -364,10 +364,12 @@ export function createMirrorWorker({
             // its first answer. Wait for one complete turn boundary, then
             // materialize the whole snapshot and switch to live mirroring.
             const recent = await client.getRecentMessages(ocId, { limit: 20 })
+            if (disposed) break
             const ready = advanceCursor(recent, null).messages
             if (!Array.isArray(ready) || ready.length === 0) { pendingImports.set(ocId, Date.now() + pendingImportRetryMs); continue }
             if (dirty) { await saveSessionMap(map, mapFile, env); dirty = false }
             const result = await importSession(ctx, ocId, { client, env, logger })
+            if (disposed) break
             map = await loadSessionMap(mapFile, env)
             const state = map.get(ocId)
             if (state && state.status === 'active') {
@@ -384,6 +386,7 @@ export function createMirrorWorker({
         }
       }
       for (const [ocId, mapping] of map) {
+        if (disposed) break
         if (!mapping || mapping.status !== 'active' || mapping.mirrorHidden) continue
         const dshId = mapping.dshSessionId
         try {
@@ -416,6 +419,7 @@ export function createMirrorWorker({
           })
           if (!mirrorAllowed()) continue
           const recent = await client.getRecentMessages(ocId, { limit: 200 })
+          if (disposed) break
           // The fetch above is an await point. Re-check immediately before any
           // write: a phone/desktop message may have started a DSH Agent turn
           // while the HTTP request was in flight. Writing then would collide
@@ -529,6 +533,7 @@ export function createMirrorWorker({
             }
           }
         } catch (error) {
+          if (disposed) break
           const detail = error instanceof Error ? `${error.message}\n${error.stack || ''}` : String(error)
           logger.warn?.(`[opencode-native] mirror ${ocId} failed: ${error instanceof Error ? error.message : String(error)}`)
           try {

@@ -115,3 +115,55 @@ test('bootstrap restores mirrors archived by a temporary plugin disable', () => 
   assert.equal(out.map.get('ses_hidden').mirrorHidden, undefined)
   assert.equal((await loadSessionMap(undefined, env)).get('ses_hidden').mirrorHidden, undefined)
 }))
+
+test('bootstrap stops without materializing or writing when unloaded during history fetch', () => withHome(async (dir) => {
+  const env = { ...process.env, DSH_HOME: dir }
+  const agent = openCodeAgentRecord({ env })
+  let cancelled = false
+  let materialized = false
+  const out = await bootstrapOpenCodeNative(null, {
+    env, agent,
+    client: { async fetchAllMessages() { cancelled = true; return [{ id: 'assistant-1', type: 'assistant' }, { id: 'user-1', type: 'user' }] } },
+    discover: async () => [{ id: 'ses_cancelled', title: 'Cancelled', location: { directory: 'C:\\w' }, time: { updated: 1 } }],
+    sessionExists: () => false,
+    materialize: async () => { materialized = true },
+    isCancelled: () => cancelled,
+    logger: { warn() {} },
+  })
+  assert.equal(materialized, false)
+  assert.equal(out.results.materialized, 0)
+  assert.equal(out.results.failed, 0)
+  assert.equal((await loadSessionRecords()).size, 0)
+}))
+
+test('bootstrap waits for a listed title and republishes active sessions after startup', () => withHome(async (dir) => {
+  const env = { ...process.env, DSH_HOME: dir }
+  const agent = openCodeAgentRecord({ env })
+  const dshId = dshSessionIdFor('ses_title')
+  await saveSessionMap(new Map([['ses_title', { openCodeSessionId: 'ses_title', dshSessionId: dshId, status: 'active', title: '正确的标题', cwd: 'C:\\w', lastMirroredMessageId: 'idle-1' }]]), undefined, env)
+  let calls = 0
+  const events = []
+  const sc = {
+    async list() {
+      calls += 1
+      if (calls === 1) return { items: [] }
+      if (calls === 2) return { items: [{ sessionId: dshId, projections: { kind: 'cached', asOfSeq: 1, values: { title: '未命名' } } }] }
+      return { items: [{ sessionId: dshId, projections: { kind: 'cached', asOfSeq: 1, values: { title: '正确的标题' } } }] }
+    },
+  }
+  const ctx = {
+    get(name) { return name === 'sessionController' ? sc : undefined },
+    emit(name, payload) { events.push({ name, payload }) },
+  }
+  await bootstrapOpenCodeNative(ctx, {
+    env, agent, client: {},
+    discover: async () => [{ id: 'ses_title', title: '正确的标题', location: { directory: 'C:\\w' }, time: { updated: 1 } }],
+    sessionExists: () => true,
+    noWorkspaceAttach: true, noTitleMarker: true, noPublish: false,
+    publishAttempts: 5, publishDelayMs: 1,
+    logger: { warn() {} },
+  })
+  assert.equal(events.length, 2)
+  assert.ok(events.every((event) => event.name === 'api-session/added'))
+  assert.ok(events.every((event) => event.payload.projections.values.title === '正确的标题'))
+}))

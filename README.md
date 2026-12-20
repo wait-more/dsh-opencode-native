@@ -53,11 +53,12 @@ git+https://github.com/wait-more/dsh-opencode-native.git
 
 插件以 MIT 许可的 `dsh-acp-agents` 为基础，保留 ACP 模型路由和原生外壳；但 OpenCode 会话的实际执行不走独立 ACP 子进程的 prompt。
 
-1. 通过 OpenCode 原服务的 HTTP API 枚举根会话与历史。
-2. 把历史翻译成规范的 DSH 原生事件并物化；持久保存 `ses_*` ↔ DSH Session UUID ↔ ACP 会话记录。
-3. DSH 发消息时，`src/opencode/execution.js` 向 TUI 正在使用的原服务发送 prompt；如需切模型，先更新同一个 OpenCode 会话的模型。随后轮询消息并把增量转成流式更新给 DSH。
-4. OpenCode 外部消息由 `src/opencode/mirror-worker.js` 每约 1.5 秒按持久游标读取；只在完整回合边界提交，长回合则实时打开并逐步写入 DSH 原生 turn。
-5. 全局 SSE `/api/event` 订阅 `session.created`、`session.deleted`；启动、重连及每 60 秒还会对账，弥补事件流断线期间可能遗漏的事件。
+1. 启动时先通过 OpenCode 原服务的 HTTP API 快速枚举根会话，把尚未物化的会话记为 `hydrating` 并立即在“正在导入 OpenCode”浮动面板中列出标题与工作区；后台队列再逐个拉取完整历史并物化，完成后移除待导入行并转为 DSH 原生会话。
+2. 点击待导入会话会将其提升到队列最前，并尽量中止当前仍在拉取历史的任务；加载完成后自动打开对应原生会话。历史本身仍按单个会话完整拉取，因为 DSH 原生日志是追加式时间线，不能用假的占位 turn 污染。
+3. 把历史翻译成规范的 DSH 原生事件并物化；持久保存 `ses_*` ↔ DSH Session UUID ↔ ACP 会话记录。
+4. DSH 发消息时，`src/opencode/execution.js` 向 TUI 正在使用的原服务发送 prompt；如需切模型，先更新同一个 OpenCode 会话的模型。随后轮询消息并把增量转成流式更新给 DSH。
+5. OpenCode 外部消息由 `src/opencode/mirror-worker.js` 每约 1.5 秒按持久游标读取；只在完整回合边界提交，长回合则实时打开并逐步写入 DSH 原生 turn。
+6. 全局 SSE `/api/event` 订阅 `session.created`、`session.deleted`；启动、重连及每 60 秒还会对账，弥补事件流断线期间可能遗漏的事件。
 
 DSH 的标题、时间线、压缩等辅助请求在 DSH 本地处理，不消耗 OpenCode 上下文，也不触发对 OpenCode 会话的本地压缩。
 
@@ -91,15 +92,17 @@ DSH 的标题、时间线、压缩等辅助请求在 DSH 本地处理，不消�
 
 ## 界面
 
-浏览器客户端 `client.js` 注册两处界面：侧栏会话行尾部的小徽标（为 OpenCode 原生会话显示专用图标），以及 New Session 行 `conversation.hero.options` 官方列表中、由宿主统一右对齐的 `OpenCode 会话` 创建选项。组件只设置自身样式和 `order`，不修改父容器、宿主样式或其他插件条目。前者只读同源 `/plugin/dsh-opencode-native/sessions`；后者调用同源 `/plugin/dsh-opencode-native/new-session-intent` 切换当前空白草稿的意图与模型。当前版本不提供独立设置页或输入框模型选择器，也不添加 `OC · ` 标题前缀。
+浏览器客户端 `client.js` 注册三处界面：侧栏会话行尾部的小徽标（为 OpenCode 原生会话显示专用图标）、New Session 行 `conversation.hero.options` 官方列表中由宿主统一右对齐的 `OpenCode 会话` 创建选项，以及 `shell.overlay` 中的“正在导入 OpenCode 会话”待导入面板。DSH 侧栏没有向原生工作区列表插入占位行的官方槽位，因此待导入行使用独立浮层而不是伪造原生会话；面板按 OpenCode 最近更新时间排序，默认只显示最近 5 条，更多时通过“展开全部”在固定高度内滚动。点击待导入行会调用同源 `/plugin/dsh-opencode-native/import-priority`，优先完成后通过 `uiWorkspace.openSession` 打开会话。待导入面板与徽标读取同源 `/plugin/dsh-opencode-native/sessions`；新建选项调用同源 `/plugin/dsh-opencode-native/new-session-intent`。当前版本不提供独立设置页或输入框模型选择器，也不添加 `OC · ` 标题前缀。
 
 ## 可选环境变量
 
 | 变量 | 作用 |
 |---|---|
 | `DSH_OPENCODE_COMMAND` | 指定 OpenCode 可执行文件路径（用于 ACP 模型目录/外壳发现） |
+| `DSH_OPENCODE_NATIVE_EAGER` | 设为 `1` 时禁用懒加载，恢复启动后串行物化全部 OpenCode 根会话 |
 | `DSH_OPENCODE_NATIVE_ONLY` | 逗号分隔的 `ses_*` 列表，启动首轮只物化指定会话；后续 SSE 仍会发现新根会话 |
 | `DSH_OPENCODE_NATIVE_BOOTSTRAP_LIMIT` | 限制启动首轮最多物化数量；`0` 或不设为不限制 |
+| `DSH_OPENCODE_NATIVE_KEEP_MIRRORS` | 设为 `1` 时临时禁用插件不隐藏/归档 OpenCode 镜像行 |
 
 ## 代码结构
 

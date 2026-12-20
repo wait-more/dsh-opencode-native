@@ -33,6 +33,7 @@ import { loadSessionMap } from './opencode/session-map.js';
 import { setNewSessionIntent } from './opencode/new-session.js';
 import { cleanupAllNativeMirrors, hideAllNativeMirrors } from './opencode/deletion.js';
 import { classifyBundleUnload, waitForBundleRemoval } from './opencode/unload.js';
+import { discoverLazyOpenCodeSessions, createImportQueue } from './opencode/lazy-import.js';
 
 const PREFIX = '/acp-agents';
 const BODY_LIMIT = 1024 * 1024;
@@ -212,6 +213,7 @@ export const inject = ['webServer', 'tools', 'subagents', 'subprocess', 'session
 export function apply(ctx) {
   const manager = createAcpManager(ctx);
   let mirrorWorker = null;
+  let importQueue = null;
   let unloading = false;
   let initPromise = Promise.resolve(null);
 
@@ -220,6 +222,7 @@ export function apply(ctx) {
     //    its config/session maps.
     await ensureOpenCodeAgent();
     await manager.start();
+    if (process.env.DSH_OPENCODE_NATIVE_EAGER === '1') {
     // 2) Take over existing OpenCode sessions in the background. Each finished
     //    session persists its native DSH materialization + ACP resume record.
     const parsedLimit = Number.parseInt(process.env.DSH_OPENCODE_NATIVE_BOOTSTRAP_LIMIT ?? '', 10);
@@ -232,15 +235,46 @@ export function apply(ctx) {
     const result = await bootstrapOpenCodeNative(ctx, {
       ...(limit === 0 ? {} : { limit }),
       ...(rolloutOnly.length > 0 ? { only: rolloutOnly } : {}),
+      isCancelled: () => unloading,
     });
     // Uninstalling while this bootstrap is still running must not leave a
     // half-populated mapping behind after cleanup clears the derived sessions.
     if (unloading) return null;
     ctx.logger?.info?.(`[opencode-native] bootstrap discovered=${result.results.discovered} materialized=${result.results.materialized} reused=${result.results.reused} failed=${result.results.failed} deferred=${result.results.deferred}`);
     const client = createOpenCodeClient(await readOpenCodeService());
+    // The plugin may be unloaded while readOpenCodeService() is awaiting.
+    // Re-check here so an unowned worker is never started after disposal.
+    if (unloading) return null;
+    mirrorWorker = createMirrorWorker({ ctx, client, intervalMs: 1500 });
+    mirrorWorker.start();
+      return null;
+    }
+    // Lazy startup: discover every root first so pending rows can appear
+    // immediately, then hydrate one session at a time in the background.
+    const client = createOpenCodeClient(await readOpenCodeService());
+    if (unloading) return null;
+    const discovered = await discoverLazyOpenCodeSessions({ ctx, client, env: process.env, logger: ctx.logger ?? console });
+    if (unloading) return null;
+    importQueue = createImportQueue({
+      initial: [...discovered.restore, ...discovered.pending],
+      logger: ctx.logger ?? console,
+      isActive: async (id) => (await loadSessionMap(undefined, process.env)).get(id)?.status === 'active',
+      importOne: (id, { signal }) => bootstrapOpenCodeNative(ctx, {
+        client,
+        agent: discovered.agent,
+        env: process.env,
+        logger: ctx.logger ?? console,
+        only: [id],
+        limit: 1,
+        signal,
+        isCancelled: () => unloading,
+      }),
+    });
+    importQueue.start();
     mirrorWorker = createMirrorWorker({ ctx, client, intervalMs: 1500 });
     mirrorWorker.start();
   })().catch((error) => {
+    if (unloading) return null;
     ctx.logger?.warn?.(`[opencode-native] initialization failed: ${error instanceof Error ? error.message : String(error)}`);
     return null;
   });
@@ -257,11 +291,29 @@ export function apply(ctx) {
       }
       try {
         const map = await loadSessionMap(undefined, process.env);
-        const sessionIds = [...map.values()]
-          .filter((entry) => entry && entry.status === 'active' && !entry.mirrorHidden)
+        const entries = [...map.values()].filter((entry) => entry && typeof entry.openCodeSessionId === 'string');
+        const sessionIds = entries
+          .filter((entry) => entry.status === 'active' && !entry.mirrorHidden)
           .map((entry) => entry.dshSessionId)
           .filter((id) => typeof id === 'string' && id.length > 0);
-        respond(request, response, 200, { ok: true, sessionIds });
+        const pending = entries
+          .filter((entry) => entry.status === 'hydrating' && !entry.mirrorHidden)
+          .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0))
+          .map((entry) => ({
+            openCodeSessionId: entry.openCodeSessionId,
+            dshSessionId: entry.dshSessionId,
+            title: entry.title || '',
+            cwd: entry.cwd || '',
+            updatedAt: entry.updatedAt || 0,
+          }));
+        const failed = entries
+          .filter((entry) => entry.status === 'error')
+          .map((entry) => ({
+            openCodeSessionId: entry.openCodeSessionId,
+            dshSessionId: entry.dshSessionId,
+            error: entry.error || '',
+          }));
+        respond(request, response, 200, { ok: true, sessionIds, pending, failed });
       } catch {
         respond(request, response, 500, { ok: false, error: 'session-map-unavailable' });
       }
@@ -285,6 +337,33 @@ export function apply(ctx) {
           enabled: body?.enabled === true,
           env: process.env,
         });
+        respond(request, response, 200, { ok: true, ...result });
+      } catch (error) {
+        respond(request, response, 400, { ok: false, error: error instanceof Error ? error.message : String(error) });
+      }
+    },
+  });
+
+  const disposePriorityImportRoute = ctx.webServer.register({
+    kind: 'exact',
+    path: '/plugin/dsh-opencode-native/import-priority',
+    async handler(request, response) {
+      if ((request.method || 'GET') !== 'POST') {
+        respond(request, response, 405, { ok: false, error: 'method-not-allowed' });
+        return;
+      }
+      try {
+        const body = await readJsonBody(request);
+        const openCodeSessionId = body && typeof body.openCodeSessionId === 'string' ? body.openCodeSessionId.trim() : '';
+        if (!openCodeSessionId) {
+          respond(request, response, 400, { ok: false, error: 'missing-openCodeSessionId' });
+          return;
+        }
+        if (!importQueue) {
+          respond(request, response, 503, { ok: false, error: 'import-queue-unavailable' });
+          return;
+        }
+        const result = importQueue.prioritize(openCodeSessionId);
         respond(request, response, 200, { ok: true, ...result });
       } catch (error) {
         respond(request, response, 400, { ok: false, error: error instanceof Error ? error.message : String(error) });
@@ -463,6 +542,27 @@ export function apply(ctx) {
   ctx.effect(
     () => async () => {
       unloading = true;
+      const logger = ctx.logger ?? console;
+      const env = process.env;
+      let pluginManager = null;
+      try { pluginManager = typeof ctx.get === 'function' ? ctx.get('pluginManager') : null; } catch { pluginManager = null; }
+      const captured = { agents: null, workspaceRegistry: null, sessions: null };
+      try { captured.agents = typeof ctx.get === 'function' ? ctx.get('agents') : ctx.agents ?? null; } catch { /* context may already be disposing */ }
+      try { captured.workspaceRegistry = typeof ctx.get === 'function' ? ctx.get('workspaceRegistry') : null; } catch { /* optional service */ }
+      try { captured.sessions = ctx.sessions ?? null; } catch { /* context may already be disposing */ }
+      const cleanupCtx = {
+        agents: captured.agents,
+        workspaceRegistry: captured.workspaceRegistry,
+        sessions: captured.sessions,
+        get(name) {
+          if (name === 'agents') return captured.agents;
+          if (name === 'workspaceRegistry') return captured.workspaceRegistry;
+          return undefined;
+        },
+        emit(name, payload) {
+          try { ctx.emit?.(name, payload); } catch { /* context may already be disposed */ }
+        },
+      };
       try {
         disposeRoute();
       } catch {
@@ -470,28 +570,16 @@ export function apply(ctx) {
       }
       try { disposeIconDataRoute(); } catch { /* ignore */ }
       try { disposeNewSessionIntentRoute(); } catch { /* ignore */ }
+      try { disposePriorityImportRoute(); } catch { /* ignore */ }
       try { mirrorWorker?.stop(); } catch { /* ignore */ }
+      try { importQueue?.stop(); } catch { /* ignore */ }
       // Wait for an in-flight startup bootstrap before clearing derived data,
       // otherwise it could recreate mappings/sessions after cleanup.
       await initPromise;
-      const logger = ctx.logger ?? console;
-      const env = process.env;
+      // bootstrap may have assigned and started the worker just before the
+      // unloading flag became visible; stop it once more after init settles.
+      try { mirrorWorker?.stop(); } catch { /* ignore */ }
       const packageName = 'dsh-opencode-native';
-      let pluginManager = null;
-      try { pluginManager = typeof ctx.get === 'function' ? ctx.get('pluginManager') : null; } catch { pluginManager = null; }
-      const cleanupCtx = {
-        agents: ctx.get('agents'),
-        workspaceRegistry: ctx.get('workspaceRegistry'),
-        sessions: ctx.sessions,
-        get(name) {
-          if (name === 'agents') return this.agents;
-          if (name === 'workspaceRegistry') return this.workspaceRegistry;
-          return undefined;
-        },
-        emit(name, payload) {
-          try { ctx.emit?.(name, payload); } catch { /* context may already be disposed */ }
-        },
-      };
       try {
         const kind = await classifyBundleUnload(pluginManager, packageName);
         if (kind === 'uninstall' || kind === 'unknown') {
