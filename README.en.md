@@ -22,10 +22,10 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the module layout, data flo
 
 ## Installation
 
-Once published to npm, install it directly from plugin management:
+Install the latest version from npm:
 
 ```sh
-dsh-opencode-native@0.2.0
+npm install dsh-opencode-native@latest
 ```
 
 The repository root also contains a plugin market `index.json`. Users can add this Git source to their plugin market and install from Discover:
@@ -33,6 +33,21 @@ The repository root also contains a plugin market `index.json`. Users can add th
 ```text
 git+https://github.com/wait-more/dsh-opencode-native.git
 ```
+
+## Temporary disable and uninstall
+
+> **Uninstall notice**
+>
+> Uninstalling this plugin removes all OpenCode session mirrors and related records and cache entries created by the plugin in DSH. Those sessions will no longer appear in DSH.
+>
+> This **does not delete the original sessions or messages in OpenCode**; you can continue using them in OpenCode.
+>
+> If you only need to pause the integration, disable the plugin instead of uninstalling it.
+
+- **Temporarily disable the plugin:** native DSH logs, mappings and ACP records are kept. The plugin releases live DSH Agents/Sessions and archives/hides only mapped DSH sessions that were **not already archived by the user**. Sessions the user had archived are never marked as plugin-hidden and stay archived on re-enable; only sessions hidden by the temporary disable are restored.
+- **Uninstall the plugin:** all plugin-derived DSH native mirror sessions, mappings, workspace/archive membership, projection cache entries, ACP resume records and new-draft intent state are removed, so no OpenCode session rows remain in DSH.
+- Neither operation deletes the original OpenCode sessions; OpenCode remains the source of truth.
+- To temporarily disable the plugin while keeping the mirrored rows visible and mapped, start DSH with `DSH_OPENCODE_NATIVE_KEEP_MIRRORS=1`.
 
 ## How It Works
 

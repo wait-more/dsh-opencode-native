@@ -31,6 +31,8 @@ import { readOpenCodeService, createOpenCodeClient } from './opencode/source.js'
 import { createMirrorWorker } from './opencode/mirror-worker.js';
 import { loadSessionMap } from './opencode/session-map.js';
 import { setNewSessionIntent } from './opencode/new-session.js';
+import { cleanupAllNativeMirrors, hideAllNativeMirrors } from './opencode/deletion.js';
+import { classifyBundleUnload, waitForBundleRemoval } from './opencode/unload.js';
 
 const PREFIX = '/acp-agents';
 const BODY_LIMIT = 1024 * 1024;
@@ -210,8 +212,10 @@ export const inject = ['webServer', 'tools', 'subagents', 'subprocess', 'session
 export function apply(ctx) {
   const manager = createAcpManager(ctx);
   let mirrorWorker = null;
+  let unloading = false;
+  let initPromise = Promise.resolve(null);
 
-  void (async () => {
+  initPromise = (async () => {
     // 1) The fork's ACP route must know its OpenCode agent before ACP reads
     //    its config/session maps.
     await ensureOpenCodeAgent();
@@ -229,12 +233,16 @@ export function apply(ctx) {
       ...(limit === 0 ? {} : { limit }),
       ...(rolloutOnly.length > 0 ? { only: rolloutOnly } : {}),
     });
+    // Uninstalling while this bootstrap is still running must not leave a
+    // half-populated mapping behind after cleanup clears the derived sessions.
+    if (unloading) return null;
     ctx.logger?.info?.(`[opencode-native] bootstrap discovered=${result.results.discovered} materialized=${result.results.materialized} reused=${result.results.reused} failed=${result.results.failed} deferred=${result.results.deferred}`);
     const client = createOpenCodeClient(await readOpenCodeService());
     mirrorWorker = createMirrorWorker({ ctx, client, intervalMs: 1500 });
     mirrorWorker.start();
   })().catch((error) => {
     ctx.logger?.warn?.(`[opencode-native] initialization failed: ${error instanceof Error ? error.message : String(error)}`);
+    return null;
   });
 
   // Read-only same-origin lookup used by the tiny sidebar icon client. It
@@ -250,7 +258,7 @@ export function apply(ctx) {
       try {
         const map = await loadSessionMap(undefined, process.env);
         const sessionIds = [...map.values()]
-          .filter((entry) => entry && entry.status === 'active')
+          .filter((entry) => entry && entry.status === 'active' && !entry.mirrorHidden)
           .map((entry) => entry.dshSessionId)
           .filter((id) => typeof id === 'string' && id.length > 0);
         respond(request, response, 200, { ok: true, sessionIds });
@@ -453,7 +461,8 @@ export function apply(ctx) {
   });
 
   ctx.effect(
-    () => () => {
+    () => async () => {
+      unloading = true;
       try {
         disposeRoute();
       } catch {
@@ -462,7 +471,52 @@ export function apply(ctx) {
       try { disposeIconDataRoute(); } catch { /* ignore */ }
       try { disposeNewSessionIntentRoute(); } catch { /* ignore */ }
       try { mirrorWorker?.stop(); } catch { /* ignore */ }
-      void manager.dispose();
+      // Wait for an in-flight startup bootstrap before clearing derived data,
+      // otherwise it could recreate mappings/sessions after cleanup.
+      await initPromise;
+      const logger = ctx.logger ?? console;
+      const env = process.env;
+      const packageName = 'dsh-opencode-native';
+      let pluginManager = null;
+      try { pluginManager = typeof ctx.get === 'function' ? ctx.get('pluginManager') : null; } catch { pluginManager = null; }
+      const cleanupCtx = {
+        agents: ctx.get('agents'),
+        workspaceRegistry: ctx.get('workspaceRegistry'),
+        sessions: ctx.sessions,
+        get(name) {
+          if (name === 'agents') return this.agents;
+          if (name === 'workspaceRegistry') return this.workspaceRegistry;
+          return undefined;
+        },
+        emit(name, payload) {
+          try { ctx.emit?.(name, payload); } catch { /* context may already be disposed */ }
+        },
+      };
+      try {
+        const kind = await classifyBundleUnload(pluginManager, packageName);
+        if (kind === 'uninstall' || kind === 'unknown') {
+          await cleanupAllNativeMirrors({ ctx: cleanupCtx, env, logger });
+        } else {
+          // Temporary disable: archive/hide mirrors without deleting native
+          // logs, mappings, ACP records or OpenCode source sessions.
+          await hideAllNativeMirrors({ ctx: cleanupCtx, env, logger });
+          if (kind === 'maybe-uninstall' && pluginManager) {
+            // removeBundle disposes the plugin before pnpm removes the package.
+            // Confirm the package really disappears before clearing hidden data.
+            void (async () => {
+              if (await waitForBundleRemoval(pluginManager, packageName)) {
+                await cleanupAllNativeMirrors({ ctx: cleanupCtx, env, logger });
+              }
+            })().catch((error) => {
+              logger.warn?.(`[opencode-native] deferred uninstall cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+            });
+          }
+        }
+      } catch (error) {
+        logger.warn?.(`[opencode-native] uninstall cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+      } finally {
+        await manager.dispose();
+      }
     },
     'acp-agents: routes and runtime',
   );

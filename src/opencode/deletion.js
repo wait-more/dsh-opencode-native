@@ -6,10 +6,11 @@
  */
 
 import { existsSync } from 'node:fs'
-import { readdir, rm } from 'node:fs/promises'
+import { readdir, rm, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { loadSessionRecords, saveSessionRecords } from '../acp/store.js'
+import { loadSessionMap, saveSessionMap } from './session-map.js'
 
 /** A source session is deleted only on an explicit 404 from GET /session/{id}. */
 export async function confirmOpenCodeDeleted(client, openCodeSessionId) {
@@ -107,4 +108,100 @@ export async function deleteNativeSession(ctx, mapping, { env = process.env, log
 
   try { ctx.emit?.('api-session/removed', dshId) } catch (error) { note(`remove notification: ${error.message}`) }
   return { deleted: true, filesRemoved, warnings }
+}
+
+/** Stop live handles and archive one native Session without removing any data. */
+export async function hideNativeSession(ctx, mapping, { logger = console } = {}) {
+  const dshId = mapping && mapping.dshSessionId
+  if (!/^(?:session-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(dshId || '')) throw new Error('invalid DSH session id for hiding')
+  const warnings = []
+  const note = (message) => { warnings.push(message); logger.warn?.(`[opencode-native] hide ${dshId}: ${message}`) }
+  const agents = typeof ctx.get === 'function' ? ctx.get('agents') : ctx.agents
+  const agent = agents?.get?.(dshId) ?? null
+  if (agent) {
+    try { if (typeof agent.cancel === 'function') await settle(agent.cancel({ kind: 'disposed' }), 8000, 'cancel agent') } catch (error) { note(`cancel agent: ${error.message}`) }
+    try { if (typeof agent.whenIdle === 'function') await settle(agent.whenIdle(), 8000, 'agent idle') } catch (error) { note(`wait agent: ${error.message}`) }
+    try {
+      const entry = agents?.store?.get?.(dshId)
+      if (entry?.agent === agent && typeof agents.detachEntered === 'function') agents.detachEntered(entry)
+      else if (!entry || entry === agent || entry.agent === agent) agents?.store?.delete?.(dshId)
+    } catch (error) { note(`evict agent: ${error.message}`) }
+  }
+  const session = ctx.sessions?.get?.(dshId)
+  if (session) {
+    try { await settle(ctx.sessions.flush(session), 8000, 'flush session') } catch (error) { note(`flush: ${error.message}`) }
+    try {
+      const entry = ctx.sessions?.store?.get?.(dshId)
+      if (entry && typeof entry.detach === 'function') await settle(entry.detach(), 8000, 'detach session')
+      else if (typeof entry === 'function') await settle(entry(), 8000, 'detach session')
+    } catch (error) { note(`detach: ${error.message}`) }
+  }
+  const registry = typeof ctx.get === 'function' ? ctx.get('workspaceRegistry') : null
+  const archivedIds = registry?.archivedSessionIds
+  const wasArchived = Array.isArray(archivedIds)
+    ? archivedIds.includes(dshId)
+    : archivedIds instanceof Set
+      ? archivedIds.has(dshId)
+      : false
+  try {
+    if (!wasArchived) {
+      if (typeof registry?.archiveSession === 'function') await registry.archiveSession(dshId, { stopActivity: true })
+      else if (typeof registry?.setSessionArchived === 'function') await registry.setSessionArchived(dshId, true)
+      else note('workspace archive API unavailable')
+    }
+  } catch (error) { note(`archive: ${error.message}`) }
+  try { ctx.emit?.('api-session/removed', dshId) } catch (error) { note(`hide notification: ${error.message}`) }
+  return { hidden: !wasArchived, alreadyArchived: wasArchived, warnings }
+}
+
+/** Hide all derived mirrors for a temporary plugin disable, preserving all data. */
+export async function hideAllNativeMirrors({ ctx, env = process.env, logger = console } = {}) {
+  if (env.DSH_OPENCODE_NATIVE_KEEP_MIRRORS === '1') return { hidden: 0, skipped: true }
+  const map = await loadSessionMap(undefined, env)
+  let hidden = 0
+  for (const mapping of map.values()) {
+    if (!mapping || mapping.status !== 'active' || !mapping.dshSessionId || mapping.mirrorHidden) continue
+    try {
+      const result = await hideNativeSession(ctx, mapping, { logger })
+      if (result.hidden) {
+        mapping.mirrorHidden = true
+        hidden += 1
+      }
+    } catch (error) {
+      logger.warn?.(`[opencode-native] hide ${mapping.openCodeSessionId ?? 'unknown'} failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  if (hidden > 0) await saveSessionMap(map, undefined, env)
+  return { hidden }
+}
+
+/**
+ * Clear every DSH-side mirror this plugin created when the plugin is unloaded.
+ *
+ * OpenCode remains the source of truth and is never touched here: this removes
+ * the derived DSH Sessions, mappings, ACP records, cache entries and plugin
+ * state so an uninstalled plugin leaves no hidden OpenCode session shell.
+ */
+export async function cleanupAllNativeMirrors({ ctx, env = process.env, logger = console } = {}) {
+  // The default uninstall behavior is to remove the plugin-derived mirrors.
+  // This escape hatch preserves them when a user only wants to disable the
+  // plugin temporarily, because DSH also disposes the plugin on disable.
+  if (env.DSH_OPENCODE_NATIVE_KEEP_MIRRORS === '1') {
+    return { cleared: 0, skipped: true }
+  }
+  const records = await loadSessionMap(undefined, env)
+  const entries = [...records.values()].filter((mapping) => mapping && mapping.dshSessionId)
+  const results = []
+  for (const mapping of entries) {
+    try {
+      results.push(await deleteNativeSession(ctx, mapping, { env, logger }))
+    } catch (error) {
+      logger.warn?.(`[opencode-native] uninstall cleanup ${mapping?.openCodeSessionId ?? 'unknown'} failed: ${error instanceof Error ? error.message : String(error)}`)
+      results.push({ deleted: false, warnings: [error instanceof Error ? error.message : String(error)] })
+    }
+  }
+
+  await saveSessionMap(new Map(), undefined, env)
+  try { await unlink(join(dshHome(env), 'opencode-native', 'new-sessions.json')) } catch (error) { /* already absent or cleanup locked */ }
+  return { cleared: entries.length, results }
 }

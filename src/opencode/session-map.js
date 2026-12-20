@@ -50,6 +50,7 @@ export function normalizeMapping(value) {
   const mirrorStepOpen = value.mirrorStepOpen === true
   const mirrorOpenSeen = Array.isArray(value.mirrorOpenSeen) ? value.mirrorOpenSeen.filter((id) => typeof id === 'string').slice(-500) : []
   const mirrorBackgroundJobs = Array.isArray(value.mirrorBackgroundJobs) ? value.mirrorBackgroundJobs.filter((id) => typeof id === 'string' && id.length > 0).slice(-50) : []
+  const mirrorHidden = value.mirrorHidden === true
   return {
     openCodeSessionId,
     acpSessionId,
@@ -68,6 +69,7 @@ export function normalizeMapping(value) {
     ...(mirrorStepOpen ? { mirrorStepOpen } : {}),
     ...(mirrorOpenSeen.length > 0 ? { mirrorOpenSeen } : {}),
     ...(mirrorBackgroundJobs.length > 0 ? { mirrorBackgroundJobs } : {}),
+    ...(mirrorHidden ? { mirrorHidden: true } : {}),
   }
 }
 
@@ -125,6 +127,7 @@ export function mergeDiscovered(previous, summaries, { updatedAt = Date.now() } 
       ...(old?.mirrorStepOpen ? { mirrorStepOpen: true } : {}),
       ...(old?.mirrorOpenSeen ? { mirrorOpenSeen: old.mirrorOpenSeen } : {}),
       ...(old?.mirrorBackgroundJobs ? { mirrorBackgroundJobs: old.mirrorBackgroundJobs } : {}),
+      ...(old?.mirrorHidden ? { mirrorHidden: true } : {}),
     })
     if (record) next.set(record.openCodeSessionId, record)
   }

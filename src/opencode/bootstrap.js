@@ -153,7 +153,7 @@ export async function bootstrapOpenCodeNative(ctx, options = {}) {
   let map = mergeDiscovered(await loadSessionMap(options.mapFile, env), summaries)
   const snapshotKey = acpSnapshotKey(agent)
   const acpRecords = await loadSessionRecords()
-  const results = { discovered: summaries.length, materialized: 0, reused: 0, failed: 0, deferred: 0 }
+  const results = { discovered: summaries.length, materialized: 0, reused: 0, restored: 0, failed: 0, deferred: 0 }
   const limit = Number.isInteger(options.limit) ? options.limit : summaries.length
   const only = options.only ? new Set(options.only) : null
   let processed = 0
@@ -169,6 +169,16 @@ export async function bootstrapOpenCodeNative(ctx, options = {}) {
       if (sessionsExist(mapping.dshSessionId)) {
         mapping.status = 'active'
         delete mapping.error
+        if (mapping.mirrorHidden) {
+          try {
+            const registry = typeof ctx?.get === 'function' ? ctx.get('workspaceRegistry') : null
+            if (typeof registry?.unarchiveSession === 'function') await registry.unarchiveSession(mapping.dshSessionId)
+            delete mapping.mirrorHidden
+            results.restored += 1
+          } catch (error) {
+            logger.warn?.(`[opencode-native] uninstall-hide restore ${mapping.openCodeSessionId}: ${error instanceof Error ? error.message : String(error)}`)
+          }
+        }
         if (!mapping.lastMirroredMessageId) {
           // Existing materialization predating the mirror cursor: anchor at the
           // current OpenCode tail so history already rendered in DSH is never
@@ -204,6 +214,7 @@ model: summary.model ? { provider: OPEN_CODE_PROVIDER, model: `${summary.model.p
         })
         mapping.status = 'active'
         delete mapping.error
+        delete mapping.mirrorHidden
         mapping.lastMirroredMessageId = newestFirst[0] && newestFirst[0].id ? newestFirst[0].id : mapping.lastMirroredMessageId
         mapping.lastMirroredAt = newestFirst[0] && newestFirst[0].time && Number.isFinite(newestFirst[0].time.created) ? newestFirst[0].time.created : mapping.lastMirroredAt
         results.materialized += 1

@@ -6,7 +6,7 @@ import { join } from 'node:path'
 
 import { bootstrapOpenCodeNative, openCodeAgentRecord, acpSnapshotKey, OPEN_CODE_PROVIDER } from '../../src/opencode/bootstrap.js'
 import { loadSessionRecords } from '../../src/acp/store.js'
-import { dshSessionIdFor } from '../../src/opencode/session-map.js'
+import { dshSessionIdFor, loadSessionMap, saveSessionMap } from '../../src/opencode/session-map.js'
 
 async function withHome(fn) {
   const dir = await mkdtemp(join(tmpdir(), 'oc-native-bootstrap-'))
@@ -40,7 +40,7 @@ test('bootstrap materializes missing roots, reuses existing, and seeds ACP sessi
     materialize: async (args) => { calls.push(args); return {} },
     logger: { warn() {} },
   })
-  assert.deepEqual(out.results, { discovered: 2, materialized: 1, reused: 1, failed: 0, deferred: 0 })
+  assert.deepEqual(out.results, { discovered: 2, materialized: 1, reused: 1, restored: 0, failed: 0, deferred: 0 })
   assert.equal(calls.length, 1)
   assert.equal(calls[0].dshSessionId, dshSessionIdFor('ses_new'))
   assert.equal(calls[0].provider, OPEN_CODE_PROVIDER)
@@ -94,4 +94,24 @@ test('bootstrap limit defers remaining roots for a later pass', () => withHome(a
   assert.equal(out.results.deferred, 2)
   assert.equal(out.map.get('ses_2').status, 'pending')
   assert.equal((await loadSessionRecords()).size, 1)
+}))
+
+test('bootstrap restores mirrors archived by a temporary plugin disable', () => withHome(async (dir) => {
+  const env = { ...process.env, DSH_HOME: dir }
+  const agent = openCodeAgentRecord({ env })
+  const dshId = dshSessionIdFor('ses_hidden')
+  const archived = []
+  await saveSessionMap(new Map([['ses_hidden', { openCodeSessionId: 'ses_hidden', dshSessionId: dshId, status: 'active', title: 'Hidden', cwd: 'C:\\w', mirrorHidden: true, lastMirroredMessageId: 'idle-1' }]]), undefined, env)
+  const ctx = { get(name) { return name === 'workspaceRegistry' ? { async unarchiveSession(id) { archived.push(id) } } : undefined } }
+  const out = await bootstrapOpenCodeNative(ctx, {
+    env, agent, client: {},
+    discover: async () => [{ id: 'ses_hidden', title: 'Hidden', location: { directory: 'C:\\w' }, time: { updated: 1 } }],
+    sessionExists: () => true,
+    noWorkspaceAttach: true, noTitleMarker: true, noPublish: true,
+    logger: { warn() {} },
+  })
+  assert.deepEqual(archived, [dshId])
+  assert.equal(out.results.restored, 1)
+  assert.equal(out.map.get('ses_hidden').mirrorHidden, undefined)
+  assert.equal((await loadSessionMap(undefined, env)).get('ses_hidden').mirrorHidden, undefined)
 }))

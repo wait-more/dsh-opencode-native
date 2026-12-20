@@ -329,7 +329,7 @@ export function createMirrorWorker({
           }
         }
         for (const [ocId, mapping] of [...map]) {
-          if (!mapping || (mapping.status !== 'active' && mapping.status !== 'pending')) continue
+          if (!mapping || mapping.mirrorHidden || (mapping.status !== 'active' && mapping.status !== 'pending')) continue
           try {
             const check = await confirmOpenCodeDeleted(client, ocId)
             if (check.confirmed) { await removeMirroredSession(map, ocId, mapping); dirty = true }
@@ -340,7 +340,7 @@ export function createMirrorWorker({
       for (const ocId of [...pendingDeletions]) {
         const mapping = map.get(ocId)
         pendingDeletions.delete(ocId)
-        if (!mapping || (mapping.status !== 'active' && mapping.status !== 'pending')) continue
+        if (!mapping || mapping.mirrorHidden || (mapping.status !== 'active' && mapping.status !== 'pending')) continue
         try {
           const check = await confirmOpenCodeDeleted(client, ocId)
           if (check.confirmed) { await removeMirroredSession(map, ocId, mapping); dirty = true }
@@ -384,7 +384,7 @@ export function createMirrorWorker({
         }
       }
       for (const [ocId, mapping] of map) {
-        if (!mapping || mapping.status !== 'active') continue
+        if (!mapping || mapping.status !== 'active' || mapping.mirrorHidden) continue
         const dshId = mapping.dshSessionId
         try {
           // DSH-originated ACP turn: DSH already wrote its own transcript.
