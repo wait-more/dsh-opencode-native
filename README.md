@@ -20,6 +20,20 @@
 - **失败提示一致**：OpenCode 返回的模型额度、认证、上游服务等 provider 错误，与 TUI 一样作为可见的 assistant 提示展示，不再把模型侧错误误报成 DSH 协议失败 `ACP_PROMPT_FAILED`。
 - **安全避让**：DSH 原生 Agent 正在运行或 ACP 回合进行中时，镜像层不并发写原生日志；网络等待后写入前会再次检查，避免 turn 编号冲突。
 
+## 安装
+
+已发布到 npm 后，可以直接用插件管理安装：
+
+```sh
+dsh-opencode-native@0.2.0
+```
+
+仓库根目录包含插件市场 `index.json`。用户也可以把以下 Git 源加入插件市场后在 Discover 中安装：
+
+```text
+git+https://github.com/wait-more/dsh-opencode-native.git
+```
+
 ## 运行方式
 
 插件以 MIT 许可的 `dsh-acp-agents` 为基础，保留 ACP 模型路由和原生外壳；但 OpenCode 会话的实际执行不走独立 ACP 子进程的 prompt。

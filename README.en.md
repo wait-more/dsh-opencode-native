@@ -20,6 +20,20 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the module layout, data flo
 - **Provider failures stay visible.** Model quota, authentication and upstream errors reported by OpenCode are rendered as a normal visible assistant notice, as in its TUI — not misreported as a DSH protocol failure such as `ACP_PROMPT_FAILED`.
 - **Concurrent-write avoidance.** The mirror does not write alongside an active DSH Agent turn or ACP turn. It re-checks Agent state after network waits and immediately before writing, preventing native turn-number collisions.
 
+## Installation
+
+Once published to npm, install it directly from plugin management:
+
+```sh
+dsh-opencode-native@0.2.0
+```
+
+The repository root also contains a plugin market `index.json`. Users can add this Git source to their plugin market and install from Discover:
+
+```text
+git+https://github.com/wait-more/dsh-opencode-native.git
+```
+
 ## How It Works
 
 The plugin is based on the MIT-licensed `dsh-acp-agents` project and keeps its ACP model routes and native shell. Actual OpenCode prompts do not use a separate ACP child process.

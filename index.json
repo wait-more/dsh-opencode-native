@@ -1,0 +1,41 @@
+{
+  "format": 1,
+  "title": {
+    "en": "OpenCode native session plugins",
+    "zh": "OpenCode 原生会话插件"
+  },
+  "description": {
+    "en": "A plugin index for dsh-opencode-native: adopt existing OpenCode sessions as native DeepSeek Harness Sessions.",
+    "zh": "dsh-opencode-native 插件索引：把已有 OpenCode 会话接管为 DSH 原生 Session。"
+  },
+  "plugins": [
+    {
+      "name": "dsh-opencode-native",
+      "title": {
+        "en": "OpenCode Native Sessions",
+        "zh": "OpenCode 原生会话"
+      },
+      "description": {
+        "en": "Adopt existing OpenCode sessions as native DeepSeek Harness Sessions. OpenCode remains the execution engine, while DSH provides native discovery, presentation, workspaces, titles, history, search and live mirroring.",
+        "zh": "把已有的 OpenCode 会话接管为 DSH 原生 Session。OpenCode 继续负责执行，DSH 提供原生发现、展示、工作区、标题、历史、搜索与实时镜像。"
+      },
+      "author": "wait-to",
+      "homepage": "https://github.com/wait-more/dsh-opencode-native",
+      "repository": {
+        "url": "https://github.com/wait-more/dsh-opencode-native"
+      },
+      "versions": [
+        {
+          "version": "0.2.0",
+          "publishTimestamp": 1797758874,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": "^0.3.0-rc.4"
+          }
+        }
+      ]
+    }
+  ]
+}
