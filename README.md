@@ -16,6 +16,8 @@
 - **OpenCode → DSH**：TUI/手机端产生的新回合会实时镜像为 DSH 原生 turn/step。长回合开始时即展示，assistant 文本、推理和工具步骤持续追加，不重复也不提前结束。
 - **后台任务提示**：识别 OpenCode 后台 shell 任务的运行与完成 synthetic 消息，在 DSH 中显示运行/完成提示，并继续镜像后台任务自动唤醒的续写。
 - **实时生命周期**：订阅 OpenCode 原生事件，自动导入新建根会话，同步删除已删会话，无需重启 DSH。
+- **从 DSH 新建 OpenCode 会话**：空白新 DSH 会话的**工作区、模式所在行**右侧插件选项区有紧凑的 `OpenCode 会话` 选项。选中只记录创建意图并切到 OpenCode 模型；发送第一条消息时才在原服务创建真正的 OpenCode 根会话，并绑定到当前 DSH 草稿。
+- **失败提示一致**：OpenCode 返回的模型额度、认证、上游服务等 provider 错误，与 TUI 一样作为可见的 assistant 提示展示，不再把模型侧错误误报成 DSH 协议失败 `ACP_PROMPT_FAILED`。
 - **安全避让**：DSH 原生 Agent 正在运行或 ACP 回合进行中时，镜像层不并发写原生日志；网络等待后写入前会再次检查，避免 turn 编号冲突。
 
 ## 运行方式
@@ -34,6 +36,7 @@ DSH 的标题、时间线、压缩等辅助请求在 DSH 本地处理，不消�
 
 ### 新建会话
 
+- **DSH 侧发起**：与工作区、模式同一行的 `OpenCode 会话` 默认关闭，只对尚未发送消息且未绑定的空白 DSH 草稿显示。工作区、草稿和正常新建流程照旧，不会立即产生空 OpenCode 会话。开启后默认使用 OpenCode 最近/默认模型，仍可用原模型选择器切换其他 OpenCode 模型；关闭会恢复此前的 DSH 模型。首条消息发送时，Host 调原服务 `POST /api/session`，由 **OpenCode 自己生成正规 `ses_*` ID**（不传自定义 id；OpenCode 虽接受自定义 id，但其 provider/免费额度运行时会拒绝）。每次创建在持久化状态中生成一次性 `creationId`，并写入 OpenCode 会话 `metadata.dshOpencodeNative`；响应丢失时用 `creationId` 对账恢复同一根，重试不会重复创建。绑定 `ses_*` 与当前 DSH Session、cwd、ACP 续接记录后直接把该消息发给原服务。早期错误格式 `ses_dsh…` 的映射会在下次使用时自动重建并清理坏根。
 - 新根会话创建事件进入待导入队列；OpenCode 子会话不会作为顶层 DSH 会话导入。
 - 空会话或首轮仍在生成时暂缓，并约每 2 秒重试；首个完整 turn 出现后自动物化、挂到对应工作区、写入 ACP 续接记录并发布为原生会话（通常数秒内）。
 - 无需重启 DSH。SSE 重连、启动和每分钟全量对账也能发现遗漏的新根会话。
@@ -49,6 +52,7 @@ DSH 的标题、时间线、压缩等辅助请求在 DSH 本地处理，不消�
 | 数据 | 位置 |
 |---|---|
 | 映射、游标、后台任务跟踪状态 | `$DSH_HOME/opencode-native/sessions.json` |
+| 新建草稿的 OpenCode 意图、原 DSH 模型、幂等创建认领 | `$DSH_HOME/opencode-native/new-sessions.json` |
 | ACP 配置与续接记录 | `$DSH_HOME/acp-agents/` |
 | DSH 原生镜像日志 | `$DSH_HOME/sessions/.../<dshSessionId>/session.v4.jsonl.zstd` |
 | DSH projection cache | `$DSH_HOME/storages/session_projcache/sessions/<dshSessionId>.json` |
@@ -58,7 +62,7 @@ DSH 的标题、时间线、压缩等辅助请求在 DSH 本地处理，不消�
 
 ## 界面
 
-浏览器客户端 `client.js` 仅注册侧栏会话行尾部的小徽标：同源读取只含 DSH Session ID 的 `/plugin/dsh-opencode-native/sessions`，为 OpenCode 原生会话显示专用图标。当前版本不再提供独立设置页或输入框模型选择器，也不添加 `OC · ` 标题前缀。
+浏览器客户端 `client.js` 注册两处界面：侧栏会话行尾部的小徽标（为 OpenCode 原生会话显示专用图标），以及 New Session 行 `conversation.hero.options` 官方列表中、由宿主统一右对齐的 `OpenCode 会话` 创建选项。组件只设置自身样式和 `order`，不修改父容器、宿主样式或其他插件条目。前者只读同源 `/plugin/dsh-opencode-native/sessions`；后者调用同源 `/plugin/dsh-opencode-native/new-session-intent` 切换当前空白草稿的意图与模型。当前版本不提供独立设置页或输入框模型选择器，也不添加 `OC · ` 标题前缀。
 
 ## 可选环境变量
 

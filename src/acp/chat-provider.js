@@ -22,6 +22,7 @@ import { homedir } from 'node:os';
 import { openAcpChatSession } from './acp-client.js';
 import { notifyAcpTurnStarted, notifyAcpTurnSettled } from '../mirror-events.js';
 import { runOpenCodeOriginalTurn } from '../opencode/execution.js';
+import { bindNewOpenCodeSession } from '../opencode/new-session.js';
 
 const CONTEXT_WINDOW = 200_000;
 const DEFAULT_MODEL = 'default';
@@ -865,6 +866,7 @@ export function createAcpChatProvider({
   readSessionRecord = () => null,
   rememberSession = () => {},
   forgetSession = () => {},
+  bindOpenCodeSession = bindNewOpenCodeSession,
   maxIdleConnections = () => 5,
   now = () => Date.now(),
 }) {
@@ -1140,12 +1142,29 @@ export function createAcpChatProvider({
     const sessionId = text(options.sessionId) || `acp-ephemeral-${Date.now().toString(36)}`;
     let connection;
     try {
+      if (agent.id === 'opencode') {
+        // A blank DSH draft explicitly marked as OpenCode is created in the
+        // original service on its very first prompt, before any ACP child
+        // session/new can run. The deterministic OpenCode id makes retries safe.
+        await bindOpenCodeSession({
+          ctx,
+          agent,
+          sessionId,
+          cwd: sessionCwd(sessionId),
+          snapshotKey: agentSnapshotKey(agent),
+          readSessionRecord,
+          rememberSession,
+          logger,
+        });
+      }
       connection = await ensureConnection(agent, sessionId);
     } catch (error) {
       yield {
         type: 'finish',
         reason: errorFinish(
-          `Could not start ${agent.name} over ACP: ${error instanceof Error ? error.message : String(error)}`,
+          agent.id === 'opencode'
+            ? `Could not start OpenCode session: ${error instanceof Error ? error.message : String(error)}`
+            : `Could not start ${agent.name} over ACP: ${error instanceof Error ? error.message : String(error)}`,
           'ACP_START_FAILED',
         ),
       };

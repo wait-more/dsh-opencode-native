@@ -1,7 +1,7 @@
-/* Read-only OpenCode session discovery client.
+/* OpenCode original-service HTTP client.
  *
- * OpenCode remains the source of truth: this module only reads its existing
- * local service descriptor and HTTP API. It never writes OpenCode storage.
+ * Discovery/mirroring use read operations. DSH-originated creation uses the
+ * documented POST /api/session endpoint; this module never edits OpenCode files.
  */
 
 import { readFile } from 'node:fs/promises';
@@ -9,11 +9,12 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 export class OpenCodeHttpError extends Error {
-  constructor(status, path) {
-    super(`OpenCode GET ${path} failed: HTTP ${status}`)
+  constructor(status, path, method = 'GET') {
+    super(`OpenCode ${method} ${path} failed: HTTP ${status}`)
     this.name = 'OpenCodeHttpError'
     this.status = status
     this.path = path
+    this.method = method
   }
 }
 
@@ -39,19 +40,29 @@ export function createOpenCodeClient(service, options = {}) {
   const authorization = 'Basic ' + Buffer.from('opencode:' + service.password).toString('base64')
   const base = service.url.replace(/\/+$/, '')
 
-  async function getJson(path, signal) {
+  async function requestJson(method, path, { body, signal, allowEmpty = false } = {}) {
+    const payload = body === undefined ? undefined : JSON.stringify(body)
     const response = await fetchImpl(base + path, {
-      headers: { Authorization: authorization, Accept: 'application/json' },
+      method,
+      headers: {
+        Authorization: authorization,
+        Accept: 'application/json',
+        ...(payload === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      ...(payload === undefined ? {} : { body: payload }),
       ...(signal === undefined ? {} : { signal }),
     })
-    const text = await response.text()
-    let body
-    try { body = JSON.parse(text) } catch { body = null }
-    if (!response.ok || body === null) {
-      if (response.status === 404) throw new OpenCodeHttpError(response.status, path)
-      throw new Error(`OpenCode GET ${path} failed: HTTP ${response.status}`)
+    const responseText = await response.text()
+    let parsed
+    try { parsed = JSON.parse(responseText) } catch { parsed = null }
+    if (!response.ok || (parsed === null && !(allowEmpty && responseText.length === 0))) {
+      throw new OpenCodeHttpError(response.status, path, method)
     }
-    return body
+    return parsed
+  }
+
+  async function getJson(path, signal) {
+    return requestJson('GET', path, { signal })
   }
 
   async function listRootSessions({ limit = 500, signal } = {}) {
@@ -86,7 +97,32 @@ export function createOpenCodeClient(service, options = {}) {
     throw new Error(`OpenCode message pagination exceeded 500 pages for ${id}`)
   }
 
-  return { service: { ...service }, listRootSessions, getSession, getRecentMessages, fetchAllMessages }
+  /**
+   * Ask OpenCode to create a root session with its own canonical id.
+   * Client-supplied ids are accepted by the API but break provider execution
+   * (free-limit runtime), so idempotency uses metadata + reconciliation instead.
+   */
+  async function createSession({ title, location, model, metadata, signal } = {}) {
+    const body = await requestJson('POST', '/api/session', {
+      body: {
+        ...(typeof title === 'string' && title.length > 0 ? { title } : {}),
+        ...(location && typeof location.directory === 'string' ? { location } : {}),
+        ...(model && typeof model.providerID === 'string' && typeof model.id === 'string' ? { model } : {}),
+        ...(metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? { metadata } : {}),
+      },
+      signal,
+    })
+    const session = body && body.data && typeof body.data.id === 'string' ? body.data : null
+    if (!session) throw new Error('OpenCode session create returned no session')
+    return session
+  }
+
+  async function deleteSession(id, { signal } = {}) {
+    await requestJson('DELETE', `/api/session/${encodeURIComponent(id)}`, { signal, allowEmpty: true })
+    return true
+  }
+
+  return { service: { ...service }, listRootSessions, getSession, getRecentMessages, fetchAllMessages, createSession, deleteSession }
 }
 
 export function openCodeSessionSummary(session) {

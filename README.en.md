@@ -16,6 +16,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the module layout, data flo
 - **OpenCode → DSH.** New turns produced by the TUI or mobile client are mirrored into native DSH turns and steps. Long external turns open immediately, then append assistant text, reasoning and tool steps as they arrive without duplicates or premature completion.
 - **Background task notices.** Running and completed OpenCode background shell jobs are recognized from tool metadata and synthetic completion messages. DSH shows running/completion notices and continues mirroring the automatic wake-up turn after a job finishes.
 - **Real-time lifecycle.** Native OpenCode events drive automatic import of new root sessions and synchronized removal of deleted sessions, with no DSH restart.
+- **Create an OpenCode session from DSH.** A compact `OpenCode 会话` option appears in the host-managed, right-aligned options group on the **workspace and mode row** of a blank new DSH session. Selecting it only records the intent and switches to an OpenCode model route. The actual OpenCode root session is created in the original service and bound to the current DSH draft when the first message is sent.
+- **Provider failures stay visible.** Model quota, authentication and upstream errors reported by OpenCode are rendered as a normal visible assistant notice, as in its TUI — not misreported as a DSH protocol failure such as `ACP_PROMPT_FAILED`.
 - **Concurrent-write avoidance.** The mirror does not write alongside an active DSH Agent turn or ACP turn. It re-checks Agent state after network waits and immediately before writing, preventing native turn-number collisions.
 
 ## How It Works
@@ -34,6 +36,7 @@ DSH auxiliary requests such as title generation, timeline summaries and compacti
 
 ### New sessions
 
+- **Started from DSH:** The option on the workspace/mode row is off by default and appears only for blank, unbound DSH drafts that have not sent a message. Workspace selection, drafts and the normal new-session flow are unchanged; no empty OpenCode session is created on click. Enabling it uses OpenCode's most recent/default model, and the regular model picker can still select other OpenCode models. Disabling restores the previous DSH model. On the first message, the Host calls `POST /api/session` and lets **OpenCode generate its canonical `ses_*` id** (no custom id: OpenCode accepts them at creation but its provider/free-limit runtime rejects them). Each creation gets a durable one-time `creationId` stored in the session's `metadata.dshOpencodeNative`; if the create response is lost, reconciliation recovers the same root via that marker instead of creating a duplicate. The mapping to the DSH Session, cwd and ACP resume record is persisted before routing the message to the original service. Legacy invalid `ses_dsh…` mappings are rebuilt automatically on next use and the bad root is retired.
 - A new root-session creation event enters the pending-import queue. OpenCode child sessions are not imported as top-level DSH sessions.
 - Empty sessions and sessions still generating their first turn are deferred. Once the first complete turn exists, the session is materialized automatically, attached to its matching workspace, given an ACP resume record and published as a native Session — typically within seconds.
 - No DSH restart is needed. SSE reconnect, startup and the once-per-minute reconciliation also discover any new root sessions missed by the event stream.
@@ -49,6 +52,7 @@ DSH auxiliary requests such as title generation, timeline summaries and compacti
 | Data | Location |
 |---|---|
 | Mapping, mirror cursor, background-job tracking state | `$DSH_HOME/opencode-native/sessions.json` |
+| New-draft OpenCode intent, previous DSH model, idempotent creation claim | `$DSH_HOME/opencode-native/new-sessions.json` |
 | ACP configuration and resume records | `$DSH_HOME/acp-agents/` |
 | DSH native mirror log | `$DSH_HOME/sessions/.../<dshSessionId>/session.v4.jsonl.zstd` |
 | DSH projection cache | `$DSH_HOME/storages/session_projcache/sessions/<dshSessionId>.json` |
@@ -58,7 +62,7 @@ Original OpenCode data is never rewritten by this plugin. Sending messages still
 
 ## Interface
 
-The browser client `client.js` only registers a small trailing badge on sidebar session rows. It reads the same-origin `/plugin/dsh-opencode-native/sessions` endpoint, which returns only DSH Session IDs, and shows the dedicated icon for OpenCode native sessions. The current version has no separate settings page or input-box model picker, and does not add an `OC · ` title prefix.
+The browser client `client.js` registers two surfaces: a small trailing badge on sidebar session rows (showing the dedicated icon for OpenCode native sessions), and an `OpenCode 会话` creation option in the official `conversation.hero.options` list on the New Session row, right-aligned by the host together with other plugin options. The component only sets its own styles and `order`; it does not modify the parent container, host styles or other plugins' entries. The badge only reads the same-origin `/plugin/dsh-opencode-native/sessions` endpoint. The option posts to the same-origin `/plugin/dsh-opencode-native/new-session-intent` endpoint to switch the current blank draft's intent and model route. The current version has no separate settings page or input-box model picker, and does not add an `OC · ` title prefix.
 
 ## Optional Environment Variables
 

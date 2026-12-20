@@ -80,3 +80,35 @@ test('transport reports running background job at first idle and returns exact i
   assert.match(finalChunk, /出片后验收。/)
   assert.match(finalChunk, /后台任务运行中 · sh_bg1/)
 })
+
+test('provider quota failure is shown as a normal assistant notice, not an ACP protocol error', async () => {
+  const oldIdle = { id: 'oldIdle', type: 'idle', time: { created: 1 } }
+  const user = { id: 'u-limit', type: 'user', time: { created: 100 }, text: '测试消息' }
+  const failure = { type: 'provider.free-limit', message: 'Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.', status: 429 }
+  const assistant = { id: 'a-limit', type: 'assistant', finish: 'error', time: { created: 101, completed: 102 }, content: [], error: failure, model: { providerID: 'opencode', id: 'subq-savant-1.4-free' } }
+  const failedIdle = { id: 'idle-limit', type: 'idle', outcome: 'failed', error: failure, time: { created: 103 } }
+  let messages = [oldIdle]
+  let prompted = false
+  const fakeFetch = async (url, options = {}) => {
+    const path = new URL(url).pathname
+    if (path.endsWith('/message')) return response({ data: messages })
+    if (path.endsWith('/prompt')) { prompted = true; messages = [assistant, user, oldIdle]; return response({ data: user }) }
+    if (/\/api\/session\/ses_limit$/.test(path)) return response({ data: { id: 'ses_limit', model: { providerID: 'opencode', id: 'subq-savant-1.4-free' } } })
+    throw new Error('unexpected ' + path)
+  }
+  const updates = []
+  const timer = setInterval(() => { if (prompted) messages = [failedIdle, assistant, user, oldIdle] }, 1)
+  try {
+    const result = await runOpenCodeOriginalTurn({ ocSessionId: 'ses_limit', promptText: '测试消息', model: 'opencode/subq-savant-1.4-free', sink: (u) => updates.push(u), pollMs: 2 }, {
+      fetch: fakeFetch, readService: async () => ({ url: 'http://127.0.0.1:1', password: 'p' }),
+    })
+    assert.equal(result.outcome.stopReason, 'end_turn')
+    assert.equal(result.providerFailure, true)
+    assert.equal(result.lastMessageId, 'idle-limit')
+    const visible = updates.filter((u) => u.sessionUpdate === 'agent_message_chunk').map((u) => u.content.text).join('')
+    assert.match(visible, /OpenCode 免费模型额度已用完/)
+    assert.match(visible, /今日免费消息已用完/)
+    assert.match(visible, /\/connect/)
+    assert.doesNotMatch(visible, /ACP_PROMPT_FAILED/)
+  } finally { clearInterval(timer) }
+})

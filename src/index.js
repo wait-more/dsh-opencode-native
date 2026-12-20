@@ -30,6 +30,7 @@ import { bootstrapOpenCodeNative, ensureOpenCodeAgent } from './opencode/bootstr
 import { readOpenCodeService, createOpenCodeClient } from './opencode/source.js';
 import { createMirrorWorker } from './opencode/mirror-worker.js';
 import { loadSessionMap } from './opencode/session-map.js';
+import { setNewSessionIntent } from './opencode/new-session.js';
 
 const PREFIX = '/acp-agents';
 const BODY_LIMIT = 1024 * 1024;
@@ -259,6 +260,30 @@ export function apply(ctx) {
     },
   });
 
+  const disposeNewSessionIntentRoute = ctx.webServer.register({
+    kind: 'exact',
+    path: '/plugin/dsh-opencode-native/new-session-intent',
+    async handler(request, response) {
+      if ((request.method || 'GET') !== 'POST') {
+        respond(request, response, 405, { ok: false, error: 'method-not-allowed' });
+        return;
+      }
+      try {
+        const body = await readJsonBody(request);
+        const result = await setNewSessionIntent({
+          ctx,
+          manager,
+          sessionId: body?.sessionId,
+          enabled: body?.enabled === true,
+          env: process.env,
+        });
+        respond(request, response, 200, { ok: true, ...result });
+      } catch (error) {
+        respond(request, response, 400, { ok: false, error: error instanceof Error ? error.message : String(error) });
+      }
+    },
+  });
+
   const disposeRoute = ctx.webServer.register({
     kind: 'prefix',
     path: PREFIX,
@@ -435,6 +460,7 @@ export function apply(ctx) {
         /* ignore */
       }
       try { disposeIconDataRoute(); } catch { /* ignore */ }
+      try { disposeNewSessionIntentRoute(); } catch { /* ignore */ }
       try { mirrorWorker?.stop(); } catch { /* ignore */ }
       void manager.dispose();
     },

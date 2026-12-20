@@ -10,6 +10,7 @@
 import { readOpenCodeService } from './source.js'
 import { newMessagesAfterCursor } from './mirror.js'
 import { backgroundRunningHint, runningBackgroundJobsFromMessage } from './background.js'
+import { openCodeFailureText } from './failure.js'
 
 const sleep = (ms, signal) => new Promise((resolve, reject) => {
   if (signal?.aborted) return reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
@@ -106,7 +107,7 @@ export async function runOpenCodeOriginalTurn({ ocSessionId, promptText, model, 
       for (const job of runningBackgroundJobsFromMessage(message)) pendingBackground.set(job.id, job)
       let state = seen.get(message.id)
       if (!state) {
-        state = { reasoning: 0, text: 0, tools: new Map() }
+        state = { reasoning: 0, text: 0, tools: new Map(), failure: false }
         seen.set(message.id, state)
       }
       for (const part of message.content) {
@@ -137,6 +138,15 @@ export async function runOpenCodeOriginalTurn({ ocSessionId, promptText, model, 
           }
         }
       }
+      // OpenCode reports provider failures (quota, auth, upstream) on the
+      // assistant message and still emits idle failed. Its TUI displays this as
+      // a normal transcript notice; do the same instead of surfacing a protocol
+      // error such as ACP_PROMPT_FAILED.
+      const failureText = openCodeFailureText(message)
+      if (failureText && !state.failure) {
+        emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: failureText } })
+        state.failure = true
+      }
     }
   }
 
@@ -152,7 +162,18 @@ export async function runOpenCodeOriginalTurn({ ocSessionId, promptText, model, 
       const idle = Array.isArray(fresh) ? fresh.find((message) => message && message.type === 'idle') : null
       if (idle) {
         if (idle.outcome === 'failed' || idle.error) {
-          const assistant = Array.isArray(fresh) ? fresh.findLast((message) => message && message.type === 'assistant' && message.error) : null
+          const assistant = Array.isArray(fresh) ? fresh.findLast((message) => message && message.type === 'assistant' && openCodeFailureText(message)) : null
+          if (assistant) {
+            // The warning was already emitted while streaming this assistant
+            // message. It is OpenCode's user-visible answer, not a transport or
+            // protocol failure of the DSH turn.
+            return { outcome: { stopReason: 'end_turn' }, note: null, lastMessageId: typeof idle.id === 'string' ? idle.id : null, providerFailure: true }
+          }
+          const warning = openCodeFailureText({ error: idle.error })
+          if (warning) {
+            emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: warning } })
+            return { outcome: { stopReason: 'end_turn' }, note: null, lastMessageId: typeof idle.id === 'string' ? idle.id : null, providerFailure: true }
+          }
           const reason = idle.error?.message || assistant?.error?.message || 'OpenCode turn failed'
           throw new Error(reason)
         }

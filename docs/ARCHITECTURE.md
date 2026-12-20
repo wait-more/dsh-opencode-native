@@ -37,6 +37,7 @@ cwd、模型、历史、搜索、projection 与事件都通过 DSH 公共 API �
 │  │  └─ workspace.js       ACP 工作区/会话挂载
 │  └─ opencode/             OpenCode 原生会话桥
 │     ├─ source.js          读取原服务 descriptor、调用 OpenCode v2 HTTP API
+│     ├─ new-session.js     DSH 新建选项意图、服务端生成 ID + metadata 认领、首条消息懒绑定
 │     ├─ events.js          /api/event SSE 订阅与解析（created/deleted）
 │     ├─ session-map.js     OpenCode ↔ DSH ↔ ACP 持久映射与游标规范
 │     ├─ native-materialize.js  历史翻译为合法 DSH 原生事件
@@ -69,6 +70,19 @@ cwd、模型、历史、搜索、projection 与事件都通过 DSH 公共 API �
 `opencode/execution.js` 向 TUI 正在使用的原 HTTP 服务发送 prompt；轮询消息并把
 assistant reasoning/text/tool 增量转成 ACP 风格 update 给 DSH sink。回合结束把精确
 idle 游标交给镜像 worker，避免重复镜像 DSH 自己发起的回合。
+
+空白 DSH 草稿可通过工作区、模式所在 New Session 行右侧、由宿主统一右对齐的
+`conversation.hero.options` 里的 `OpenCode 会话` 选项设置创建意图。该控件不修改
+共享父容器，与其他插件在同一官方 list 中按各自 id/order 共存。Host 只校验空白状态、记录原模型并切换当前 DSH Agent 到 OpenCode 模型，
+不调用 OpenCode。首条真正用户消息进入 `chat-provider` 时，`new-session.js` 调原服务
+`POST /api/session`，**不传自定义 id**，由 OpenCode 生成其运行时认可的正规 `ses_*`。
+实测 OpenCode 接受手写 id 却能创建存储，但随后所有模型都会返回 `provider.free-limit`；
+因此不能再用 `ses_dsh…` 作为幂等键。创建前在状态文件生成一次性 `creationId`，并用
+`metadata.dshOpencodeNative.{dshSessionId,creationId}` 写入 OpenCode；响应丢失时先按
+metadata 对账恢复已创建根，找不到才再次创建。SSE 自动导入看到创建认领时跳过；映射、
+cwd、ACP record 保存成功后清理意图并让现有连接载入同一个 OpenCode 根。旧错误
+`ses_dsh…` 映射在下次使用时自动创建正常根、重绑并删除坏根。DSH 实际新建会话 id
+形如 `session-<uuid>`；导入镜像使用裸 UUID，两者都在删除与绑定校验范围内。
 
 ### 3. OpenCode → DSH
 

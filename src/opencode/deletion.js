@@ -56,7 +56,7 @@ async function settle(promise, ms, label) {
 /** Remove the DSH-side mirror and its integration records. Idempotent. */
 export async function deleteNativeSession(ctx, mapping, { env = process.env, logger = console } = {}) {
   const dshId = mapping && mapping.dshSessionId
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(dshId || '')) throw new Error('invalid DSH session id for deletion')
+  if (!/^(?:session-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(dshId || '')) throw new Error('invalid DSH session id for deletion')
   const warnings = []
   const note = (message) => { warnings.push(message); logger.warn?.(`[opencode-native] delete ${dshId}: ${message}`) }
 

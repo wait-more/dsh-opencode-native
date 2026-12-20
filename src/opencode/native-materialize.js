@@ -7,6 +7,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { backgroundCompletionHint, backgroundJobIdOf, backgroundRunningHint, runningBackgroundJobsFromMessage } from './background.js'
+import { openCodeFailureText } from './failure.js'
 
 function textPart(part) {
   if (!part) return ''
@@ -177,16 +178,8 @@ export function translateOpenCodeMessages(messages, {
     // and finish:'error' plus an error object. Preserve the failure as visible
     // transcript text so neither initial import nor external mirroring drops it
     // (otherwise the turn would look like a completed user-only turn).
-    const failure = message.error && typeof message.error === 'object'
-      ? message.error
-      : (message.finish === 'error' ? { message: 'OpenCode assistant failed without error details' } : null)
-    if (failure) {
-      const reason = typeof failure.message === 'string' && failure.message.trim()
-        ? failure.message.trim()
-        : (typeof failure.type === 'string' && failure.type ? failure.type : 'unknown error')
-      const prefix = failure.type === 'provider.free-limit' ? 'OpenCode 免费模型额度已用完（HTTP 429）' : 'OpenCode 错误'
-      blocks.push({ type: 'text', text: `⚠ ${prefix}：${reason}` })
-    }
+    const failureText = openCodeFailureText(message)
+    if (failureText) blocks.push({ type: 'text', text: failureText })
     if (blocks.length === 0) continue
     for (const job of runningBackgroundJobsFromMessage(message)) pendingBackground.set(job.id, job)
     if (turn === 0) beginTurn()

@@ -1004,6 +1004,7 @@ export function createAcpManager(ctx) {
     detectNow,
     refreshRegistry,
     listAgents,
+    listModels: (provider) => chat.listModels(provider),
     dispatch,
     sessionState,
     applySession,

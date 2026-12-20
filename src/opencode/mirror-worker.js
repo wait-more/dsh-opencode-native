@@ -12,6 +12,7 @@ import { backgroundCompletionHint, backgroundJobIdOf, backgroundRunningHint, run
 import { streamOpenCodeEvents } from './events.js'
 import { confirmOpenCodeDeleted, deleteNativeSession } from './deletion.js'
 import { bootstrapOpenCodeNative } from './bootstrap.js'
+import { isClaimedNewSession } from './new-session.js'
 
 const TURN_TYPES = new Set(['turn/start', 'turn/end', 'step/start', 'step/end', 'system/message', 'assistant/message', 'tool/call', 'tool/result'])
 
@@ -351,6 +352,13 @@ export function createMirrorWorker({
           if (disposed || due > Date.now() || pendingDeletions.has(ocId)) continue
           const existing = map.get(ocId)
           if (existing && existing.status === 'active') { pendingImports.delete(ocId); continue }
+          try {
+            // A DSH-originated prompt is already creating/binding this root to
+            // its existing native Session. Never import it as a second Session.
+            const fresh = (await loadSessionMap(mapFile, env)).get(ocId)
+            if (fresh && fresh.status === 'active') { pendingImports.delete(ocId); continue }
+            if (await isClaimedNewSession(env, ocId, client)) { pendingImports.delete(ocId); continue }
+          } catch { /* fall through to normal discovery; binding remains durable */ }
           try {
             // A newly created OpenCode session is often empty or still streaming
             // its first answer. Wait for one complete turn boundary, then
