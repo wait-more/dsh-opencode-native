@@ -6,7 +6,7 @@
   "homepage": "https://github.com/wait-more/dsh-opencode-native",
   "repository": {
     "type": "git",
-    "url": "https://github.com/wait-more/dsh-opencode-native.git"
+    "url": "git+https://github.com/wait-more/dsh-opencode-native.git"
   },
   "keywords": [
     "dsh-plugin",
