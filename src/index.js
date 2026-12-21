@@ -36,6 +36,8 @@ import { classifyBundleUnload, waitForBundleRemoval } from './opencode/unload.js
 import { discoverLazyOpenCodeSessions, createImportQueue } from './opencode/lazy-import.js';
 import { withSessionMapLock } from './opencode/map-lock.js';
 import { resolveImportConcurrency } from './opencode/concurrency.js';
+import { createFormService, FormServiceError } from './opencode/forms.js';
+import { createNativeQuestionBridge } from './opencode/native-questions.js';
 
 const PREFIX = '/acp-agents';
 const BODY_LIMIT = 1024 * 1024;
@@ -215,6 +217,8 @@ export const inject = ['webServer', 'tools', 'subagents', 'subprocess', 'session
 export function apply(ctx) {
   const manager = createAcpManager(ctx);
   let mirrorWorker = null;
+  let formService = null;
+  const nativeQuestionBridge = createNativeQuestionBridge({ ctx, logger: ctx.logger ?? console });
   let importQueue = null;
   let unloading = false;
   let initPromise = Promise.resolve(null);
@@ -249,6 +253,8 @@ export function apply(ctx) {
     if (unloading) return null;
     mirrorWorker = createMirrorWorker({ ctx, client, intervalMs: 1500 });
     mirrorWorker.start();
+    formService = createFormService({ client, env: process.env, logger: ctx.logger ?? console, nativeBridge: nativeQuestionBridge });
+    formService.start();
       return null;
     }
     // Lazy startup: discover every root first so pending rows can appear
@@ -284,6 +290,8 @@ export function apply(ctx) {
       childImportConcurrency: subagentConcurrency,
     });
     mirrorWorker.start();
+    formService = createFormService({ client, env: process.env, logger: ctx.logger ?? console, nativeBridge: nativeQuestionBridge });
+    formService.start();
   })().catch((error) => {
     if (unloading) return null;
     ctx.logger?.warn?.(`[opencode-native] initialization failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -378,6 +386,81 @@ export function apply(ctx) {
         respond(request, response, 200, { ok: true, ...result });
       } catch (error) {
         respond(request, response, 400, { ok: false, error: error instanceof Error ? error.message : String(error) });
+      }
+    },
+  });
+
+  const disposeFormsRoute = ctx.webServer.register({
+    kind: 'exact',
+    path: '/plugin/dsh-opencode-native/forms',
+    async handler(request, response) {
+      if ((request.method || 'GET') !== 'GET') {
+        respond(request, response, 405, { ok: false, error: 'method-not-allowed' });
+        return;
+      }
+      if (!formService) {
+        respond(request, response, 200, { ok: true, forms: [] });
+        return;
+      }
+      try {
+        respond(request, response, 200, { ok: true, forms: await formService.snapshot() });
+      } catch {
+        respond(request, response, 500, { ok: false, error: 'forms-unavailable' });
+      }
+    },
+  });
+
+  const disposeFormReplyRoute = ctx.webServer.register({
+    kind: 'exact',
+    path: '/plugin/dsh-opencode-native/forms/reply',
+    async handler(request, response) {
+      if ((request.method || 'GET') !== 'POST') {
+        respond(request, response, 405, { ok: false, error: 'method-not-allowed' });
+        return;
+      }
+      if (!formService) {
+        respond(request, response, 503, { ok: false, error: 'forms-unavailable', message: '问题服务尚未就绪。' });
+        return;
+      }
+      try {
+        const body = await readJsonBody(request);
+        const result = await formService.reply(body?.id, body?.answer);
+        respond(request, response, 200, { ok: true, ...result });
+      } catch (error) {
+        const status = error instanceof FormServiceError ? error.status : 400;
+        respond(request, response, status, {
+          ok: false,
+          error: error?.code || 'form-reply-failed',
+          message: error instanceof Error ? error.message : String(error),
+          ...(error?.fieldKey ? { fieldKey: error.fieldKey } : {}),
+        });
+      }
+    },
+  });
+
+  const disposeFormCancelRoute = ctx.webServer.register({
+    kind: 'exact',
+    path: '/plugin/dsh-opencode-native/forms/cancel',
+    async handler(request, response) {
+      if ((request.method || 'GET') !== 'POST') {
+        respond(request, response, 405, { ok: false, error: 'method-not-allowed' });
+        return;
+      }
+      if (!formService) {
+        respond(request, response, 503, { ok: false, error: 'forms-unavailable', message: '问题服务尚未就绪。' });
+        return;
+      }
+      try {
+        const body = await readJsonBody(request);
+        const result = await formService.cancel(body?.id, body?.message || '');
+        respond(request, response, 200, { ok: true, ...result });
+      } catch (error) {
+        const status = error instanceof FormServiceError ? error.status : 400;
+        respond(request, response, status, {
+          ok: false,
+          error: error?.code || 'form-cancel-failed',
+          message: error instanceof Error ? error.message : String(error),
+        });
       }
     },
   });
@@ -582,6 +665,10 @@ export function apply(ctx) {
       try { disposeIconDataRoute(); } catch { /* ignore */ }
       try { disposeNewSessionIntentRoute(); } catch { /* ignore */ }
       try { disposePriorityImportRoute(); } catch { /* ignore */ }
+      try { disposeFormsRoute(); } catch { /* ignore */ }
+      try { disposeFormReplyRoute(); } catch { /* ignore */ }
+      try { disposeFormCancelRoute(); } catch { /* ignore */ }
+      try { formService?.stop(); } catch { /* ignore */ }
       try { mirrorWorker?.stop(); } catch { /* ignore */ }
       try { importQueue?.stop(); } catch { /* ignore */ }
       // Wait for an in-flight startup bootstrap before clearing derived data,

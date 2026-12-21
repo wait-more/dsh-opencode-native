@@ -47,6 +47,8 @@ cwd、模型、历史、搜索、projection 与事件都通过 DSH 公共 API �
 │     ├─ native-materialize.js  历史翻译为合法 DSH 原生事件
 │     ├─ bootstrap.js       发现根会话、物化、工作区挂载与 ACP 续接记录
 │     ├─ subagents.js       OpenCode 子会话 → DSH 原生一次性子智能体会话与父目录
+│     ├─ forms.js           OpenCode Form/Questions：目录对账、SSE、校验与回答/取消
+│     ├─ native-questions.js OpenCode Form → DSH AskUserQuestion 原生问答桥
 │     ├─ execution.js       DSH→原服务 prompt/模型选择与进度回传
 │     ├─ mirror.js          完整回合边界判断与事件游标
 │     ├─ mirror-worker.js   OpenCode→DSH 实时镜像、后台任务提示、生命周期对账
@@ -138,6 +140,21 @@ cwd、ACP record 保存成功后清理意图并让现有连接载入同一个 Op
   移出 DSH Agent、detach 原生 Session、移除工作区/归档/缓存/ACP 记录/映射，并发送
   `api-session/removed`。网络错误与 5xx 不会删除任何数据。
 - SSE 重连、插件启动和每分钟对账补发现事件流断开期间遗漏的新建与删除。
+
+### 5. OpenCode 提问（Form）
+
+OpenCode 2.6 的交互提问通过 Form API 暴露，而不是 `question` 字符串：
+`GET /api/form`（可带 `location[directory]`）列 pending，`GET /api/session/{id}/form` 列会话 pending，
+`POST /api/session/{id}/form/{formID}/reply` 提交 `{ answer: { [field.key]: value } }`，
+`DELETE /api/session/{id}/form/{formID}` 取消，SSE 事件为 `form.created` / `form.replied` / `form.cancelled`。
+`forms.js` 按映射中所有唯一 cwd 对账（覆盖 UNC/其他工作区），同时接收 SSE 实时更新；
+对于普通文本/选项/多选/自定义/布尔/数字字段，`forms.js` 优先调用 `ctx.userQuestions.ask({agent,questions})`：
+目标 DSH 会话没有 live Agent 时临时 `ctx.agents.resume({resumeSessionId})`，问答结束/取消后 dispose；
+官方 `dsh-client-ui-user-questions` 在桌面和手机端渲染原生问答卡，form 快照标 `native:true`，桌面 overlay 不重复显示。
+含 `when` 条件字段或 external 等原生协议无法表达的表单，`client.js` 通过全局 `shell.overlay`
+模态框渲染并调用同源 `/forms/reply` / `/forms/cancel`；原生“跳过”映射为取消原 form。
+Host 端在调用 OpenCode 前按 Form schema 校验 required、string min/max/pattern/format、
+number/integer 范围、boolean、multiselect minItems/maxItems 与 `when` 条件；external 字段提示在 OpenCode 中完成。
 
 ## 不变量
 

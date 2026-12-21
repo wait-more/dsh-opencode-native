@@ -126,7 +126,39 @@ export function createOpenCodeClient(service, options = {}) {
     return true
   }
 
-  return { service: { ...service }, listSessions, listRootSessions, getSession, getRecentMessages, fetchAllMessages, createSession, deleteSession }
+  async function listForms({ directory = null, signal } = {}) {
+    const query = typeof directory === 'string' && directory.length > 0
+      ? `?location%5Bdirectory%5D=${encodeURIComponent(directory)}`
+      : ''
+    const body = await getJson(`/api/form${query}`, signal)
+    return Array.isArray(body?.data) ? body.data : []
+  }
+
+  async function listSessionForms(sessionID, signal) {
+    const body = await getJson(`/api/session/${encodeURIComponent(sessionID)}/form`, signal)
+    return Array.isArray(body?.data) ? body.data : []
+  }
+
+  async function replyForm(sessionID, formID, answer) {
+    await requestJson('POST', `/api/session/${encodeURIComponent(sessionID)}/form/${encodeURIComponent(formID)}/reply`, {
+      body: { answer },
+      allowEmpty: true,
+    })
+    return true
+  }
+
+  async function cancelForm(sessionID, formID, { message = null } = {}) {
+    const query = typeof message === 'string' && message.length > 0 ? `?message=${encodeURIComponent(message)}` : ''
+    await requestJson('DELETE', `/api/session/${encodeURIComponent(sessionID)}/form/${encodeURIComponent(formID)}${query}`, {
+      allowEmpty: true,
+    })
+    return true
+  }
+
+  return {
+    service: { ...service }, listSessions, listRootSessions, getSession, getRecentMessages, fetchAllMessages, createSession, deleteSession,
+    listForms, listSessionForms, replyForm, cancelForm,
+  }
 }
 
 export function openCodeSessionSummary(session) {

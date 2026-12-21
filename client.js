@@ -12,6 +12,9 @@ window.__ModuleLoader__.load({
     const DATA_URL = '/plugin/dsh-opencode-native/sessions';
     const INTENT_URL = '/plugin/dsh-opencode-native/new-session-intent';
     const PRIORITY_URL = '/plugin/dsh-opencode-native/import-priority';
+    const FORMS_URL = '/plugin/dsh-opencode-native/forms';
+    const FORM_REPLY_URL = '/plugin/dsh-opencode-native/forms/reply';
+    const FORM_CANCEL_URL = '/plugin/dsh-opencode-native/forms/cancel';
     const LABEL = 'OpenCode 原生会话';
     let openCodeIds = new Set();
     let pendingSessions = [];
@@ -20,6 +23,9 @@ window.__ModuleLoader__.load({
     let lastFetch = 0;
     let inflight = null;
     let loaded = false;
+    let pendingForms = [];
+    let formsInflight = null;
+    let formsLastFetch = 0;
     const listeners = new Set();
 
     async function refresh() {
@@ -38,6 +44,22 @@ window.__ModuleLoader__.load({
         .catch(() => {})
         .finally(() => { inflight = null; });
       return inflight;
+    }
+
+    async function refreshForms(force = false) {
+      if (formsInflight) return formsInflight;
+      if (!force && Date.now() - formsLastFetch < 700) return null;
+      formsLastFetch = Date.now();
+      formsInflight = fetch(FORMS_URL, { credentials: 'same-origin', headers: { accept: 'application/json' }, cache: 'no-store' })
+        .then((response) => response.ok ? response.json() : null)
+        .then((data) => {
+          if (!data || !Array.isArray(data.forms)) return;
+          pendingForms = data.forms;
+          for (const listener of [...listeners]) listener();
+        })
+        .catch(() => {})
+        .finally(() => { formsInflight = null; });
+      return formsInflight;
     }
 
     function OpenCodeIcon({ size = 15 }) {
@@ -302,13 +324,261 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function formFieldDefault(field) {
+      if (field.type === 'multiselect') return Array.isArray(field.default) ? field.default.slice() : [];
+      if (field.type === 'boolean') return typeof field.default === 'boolean' ? field.default : false;
+      if (field.type === 'number' || field.type === 'integer') return Object.prototype.hasOwnProperty.call(field, 'default') ? field.default : null;
+      if (field.type === 'string') return typeof field.default === 'string' ? field.default : '';
+      return null;
+    }
+
+    function formFieldActive(field, answers) {
+      if (!Array.isArray(field.when)) return true;
+      return field.when.every((condition) => {
+        if (!condition || typeof condition !== 'object') return true;
+        const present = Object.prototype.hasOwnProperty.call(answers, condition.key);
+        const actual = present ? answers[condition.key] : undefined;
+        return condition.op === 'eq' ? (present && actual === condition.value) : (!present || actual !== condition.value);
+      });
+    }
+
+    const formInputStyle = {
+      width: '100%', boxSizing: 'border-box', padding: '8px 10px', borderRadius: 8,
+      border: '1px solid var(--dsw-alias-border-secondary, rgba(128,128,128,.32))',
+      background: 'var(--dsw-alias-bg-secondary, rgba(128,128,128,.08))',
+      color: 'var(--dsw-alias-label-primary, inherit)', fontFamily: 'inherit', fontSize: 13, lineHeight: '20px',
+    };
+
+    function FormFieldControl({ field, value, onChange, customText, onCustomText }) {
+      const label = field.title || field.key;
+      if (field.type === 'string') {
+        const options = Array.isArray(field.options) ? field.options : [];
+        if (options.length > 0) {
+          const optionValues = new Set(options.map((option) => option.value));
+          return h('div', { role: 'radiogroup', 'aria-label': label, style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+            options.map((option) => {
+              const selected = value === option.value;
+              return h('button', {
+                key: option.value, type: 'button', role: 'radio', 'aria-checked': selected,
+                onClick: () => { if (onCustomText) onCustomText(''); onChange(option.value); },
+                style: {
+                  display: 'flex', flexDirection: 'column', gap: 2, width: '100%', textAlign: 'left', padding: '8px 10px',
+                  borderRadius: 8, border: selected ? '1px solid var(--dsw-alias-accent-primary, #8b5cf6)' : '1px solid var(--dsw-alias-border-secondary, rgba(128,128,128,.24))',
+                  background: selected ? 'var(--dsw-alias-interactive-bg-hover, rgba(139,92,246,.12))' : 'transparent',
+                  color: 'inherit', fontFamily: 'inherit', cursor: 'pointer',
+                },
+              },
+                h('span', { style: { fontSize: 13, fontWeight: 500 } }, option.label || option.value),
+                option.description ? h('span', { style: { fontSize: 12, opacity: 0.76, lineHeight: '18px' } }, option.description) : null,
+              );
+            }),
+            field.custom === true ? h('input', {
+              type: 'text', value: customText || '', placeholder: '其他答案…', 'aria-label': `${label}：其他答案`,
+              onChange: (event) => { if (onCustomText) onCustomText(event.target.value); onChange(event.target.value); },
+              style: { ...formInputStyle, marginTop: 2 },
+            }) : null,
+          );
+        }
+        const inputType = field.format === 'email' ? 'email' : field.format === 'uri' ? 'url'
+          : field.format === 'date' ? 'date' : field.format === 'date-time' ? 'datetime-local' : 'text';
+        return h('input', {
+          type: inputType, value: typeof value === 'string' ? value : '', placeholder: field.placeholder || '',
+          minLength: field.minLength, maxLength: field.maxLength, 'aria-label': label,
+          onChange: (event) => onChange(event.target.value), style: formInputStyle,
+        });
+      }
+      if (field.type === 'number' || field.type === 'integer') {
+        return h('input', {
+          type: 'number', value: value === null || value === undefined ? '' : value,
+          min: typeof field.minimum === 'number' ? field.minimum : undefined,
+          max: typeof field.maximum === 'number' ? field.maximum : undefined,
+          step: field.type === 'integer' ? 1 : 'any', 'aria-label': label,
+          onChange: (event) => onChange(event.target.value === '' ? null : event.target.value), style: formInputStyle,
+        });
+      }
+      if (field.type === 'boolean') {
+        return h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' } },
+          h('input', { type: 'checkbox', checked: value === true, 'aria-label': label, onChange: (event) => onChange(event.target.checked) }),
+          h('span', null, value === true ? '是' : '否'),
+        );
+      }
+      if (field.type === 'multiselect') {
+        const options = Array.isArray(field.options) ? field.options : [];
+        const selected = Array.isArray(value) ? value : [];
+        const optionValues = new Set(options.map((option) => option.value));
+        return h('div', { role: 'group', 'aria-label': label, style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+          options.map((option) => h('label', {
+            key: option.value, style: { display: 'flex', alignItems: 'flex-start', gap: 8, padding: '6px 8px', borderRadius: 8, cursor: 'pointer', background: 'transparent' },
+          },
+            h('input', {
+              type: 'checkbox', checked: selected.includes(option.value),
+              onChange: (event) => {
+                const base = Array.isArray(value) ? value : [];
+                const next = event.target.checked ? [...new Set([...base, option.value])] : base.filter((item) => item !== option.value);
+                onChange(next);
+              },
+            }),
+            h('span', { style: { display: 'flex', flexDirection: 'column', gap: 2 } },
+              h('span', { style: { fontSize: 13 } }, option.label || option.value),
+              option.description ? h('span', { style: { fontSize: 12, opacity: 0.76, lineHeight: '18px' } }, option.description) : null,
+            ),
+          )),
+          field.custom === true ? h('input', {
+            type: 'text', value: customText || '', placeholder: '其他选项，用逗号分隔…', 'aria-label': `${label}：其他选项`,
+            onChange: (event) => {
+              const text = event.target.value;
+              if (onCustomText) onCustomText(text);
+              const base = (Array.isArray(value) ? value : []).filter((item) => optionValues.has(item));
+              const extras = text.split(/[,，]/).map((item) => item.trim()).filter(Boolean);
+              onChange([...new Set([...base, ...extras])]);
+            },
+            style: { ...formInputStyle, marginTop: 2 },
+          }) : null,
+        );
+      }
+      if (field.type === 'external') {
+        return h('div', { style: { fontSize: 12, opacity: 0.8, lineHeight: '18px', wordBreak: 'break-all' } },
+          '此外部字段需要在 OpenCode 的交互组件中完成：', field.url || '',
+        );
+      }
+      return h('div', { style: { fontSize: 12, opacity: 0.7 } }, `暂不支持的字段类型：${field.type}`);
+    }
+
+    function OpenCodeFormCard({ form, total }) {
+      const [answers, setAnswers] = React.useState(() => Object.fromEntries((form.fields || []).map((field) => [field.key, formFieldDefault(field)])));
+      const [customTexts, setCustomTexts] = React.useState(() => {
+        const next = {};
+        for (const field of form.fields || []) {
+          if (!Array.isArray(field.options) || field.custom !== true) continue;
+          const values = new Set(field.options.map((option) => option.value));
+          const initial = formFieldDefault(field);
+          if (field.type === 'string' && typeof initial === 'string' && initial.length > 0 && !values.has(initial)) next[field.key] = initial;
+          if (field.type === 'multiselect' && Array.isArray(initial) && initial.some((item) => !values.has(item))) next[field.key] = initial.filter((item) => !values.has(item)).join(', ');
+        }
+        return next;
+      });
+      const [busy, setBusy] = React.useState('');
+      const [error, setError] = React.useState('');
+      const visibleFields = (form.fields || []).filter((field) => !field.hidden && formFieldActive(field, answers));
+      const setAnswer = (key, value) => setAnswers((current) => ({ ...current, [key]: value }));
+      const setCustomText = (key, value) => setCustomTexts((current) => ({ ...current, [key]: value }));
+
+      async function submit() {
+        if (busy) return;
+        for (const field of visibleFields) {
+          const value = answers[field.key];
+          const missing = value === null || value === undefined || value === '' || (Array.isArray(value) && value.length === 0);
+          if (field.required === true && missing) {
+            setError(`请回答「${field.title || field.key}」`);
+            return;
+          }
+        }
+        setBusy('reply');
+        setError('');
+        try {
+          const response = await fetch(FORM_REPLY_URL, {
+            method: 'POST', credentials: 'same-origin',
+            headers: { accept: 'application/json', 'content-type': 'application/json' },
+            body: JSON.stringify({ id: form.id, answer: answers }),
+          });
+          const data = await response.json().catch(() => null);
+          if (!response.ok || !data || data.ok !== true) throw new Error((data && (data.message || data.error)) || `HTTP ${response.status}`);
+          await refreshForms(true);
+        } catch (failure) {
+          setError(failure instanceof Error ? failure.message : String(failure));
+          if (/已.*处理|不存在/.test(failure instanceof Error ? failure.message : '')) void refreshForms(true);
+        } finally { setBusy(''); }
+      }
+
+      async function cancel() {
+        if (busy) return;
+        setBusy('cancel');
+        setError('');
+        try {
+          const response = await fetch(FORM_CANCEL_URL, {
+            method: 'POST', credentials: 'same-origin',
+            headers: { accept: 'application/json', 'content-type': 'application/json' },
+            body: JSON.stringify({ id: form.id, message: '在 DSH 中取消回答' }),
+          });
+          const data = await response.json().catch(() => null);
+          if (!response.ok || !data || data.ok !== true) throw new Error((data && (data.message || data.error)) || `HTTP ${response.status}`);
+          await refreshForms(true);
+        } catch (failure) {
+          setError(failure instanceof Error ? failure.message : String(failure));
+        } finally { setBusy(''); }
+      }
+
+      return h('div', {
+        role: 'dialog', 'aria-modal': 'true', 'aria-label': 'OpenCode 提问', 'data-opencode-native-form': form.id,
+        style: {
+          width: 'min(560px, 100%)', maxHeight: 'calc(100vh - 40px)', display: 'flex', flexDirection: 'column', overflow: 'hidden',
+          borderRadius: 14, border: '1px solid var(--dsw-alias-border-secondary, rgba(128,128,128,.28))',
+          background: 'var(--dsw-specific-sidebar-fill, #1c1e24)', color: 'var(--dsw-alias-label-primary, #f4f4f5)',
+          boxShadow: '0 22px 70px rgba(0,0,0,.48)', fontFamily: 'inherit',
+        },
+      },
+        h('div', { style: { flex: 'none', display: 'flex', alignItems: 'flex-start', gap: 10, padding: '15px 16px 12px', borderBottom: '1px solid var(--dsw-alias-border-secondary, rgba(128,128,128,.2))' } },
+          h(OpenCodeIcon, { size: 20 }),
+          h('div', { style: { flex: 1, minWidth: 0 } },
+            h('div', { style: { fontSize: 12, opacity: 0.68, marginBottom: 2 } }, 'OpenCode 需要你的回答'),
+            h('div', { style: { fontSize: 16, fontWeight: 650, lineHeight: '22px' } }, form.title || '问题'),
+            h('div', { style: { fontSize: 12, opacity: 0.68, marginTop: 3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+              form.sessionTitle || form.sessionID,
+              total > 1 ? ` · 还有 ${total - 1} 个待回答` : '',
+            ),
+          ),
+        ),
+        h('div', { style: { flex: '1 1 auto', minHeight: 0, overflowY: 'auto', padding: '14px 16px', display: 'flex', flexDirection: 'column', gap: 14 } },
+          form.unsupportedReason ? h('div', { role: 'alert', style: { padding: '8px 10px', borderRadius: 8, background: 'rgba(245,158,11,.12)', fontSize: 12, lineHeight: '18px' } }, form.unsupportedReason) : null,
+          visibleFields.map((field) => h('div', { key: field.key, style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+            h('div', { style: { fontSize: 13, fontWeight: 550, lineHeight: '19px' } }, field.title || field.key, field.required === true ? h('span', { 'aria-hidden': 'true', style: { marginLeft: 4, color: 'var(--dsw-alias-state-error-primary, #f87171)' } }, '*') : null),
+            field.description ? h('div', { style: { fontSize: 12, opacity: 0.76, lineHeight: '18px', whiteSpace: 'pre-wrap' } }, field.description) : null,
+            h(FormFieldControl, {
+              field, value: answers[field.key], customText: customTexts[field.key],
+              onChange: (value) => setAnswer(field.key, value),
+              onCustomText: (value) => setCustomText(field.key, value),
+            }),
+          )),
+          error ? h('div', { role: 'alert', style: { padding: '8px 10px', borderRadius: 8, fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-state-error-primary, #f87171)', background: 'rgba(248,113,113,.1)' } }, error) : null,
+        ),
+        h('div', { style: { flex: 'none', display: 'flex', justifyContent: 'flex-end', gap: 8, padding: '11px 16px', borderTop: '1px solid var(--dsw-alias-border-secondary, rgba(128,128,128,.2))' } },
+          h('button', {
+            type: 'button', disabled: Boolean(busy), onClick: cancel,
+            style: { padding: '7px 13px', borderRadius: 8, border: '1px solid var(--dsw-alias-border-secondary, rgba(128,128,128,.28))', background: 'transparent', color: 'inherit', fontFamily: 'inherit', fontSize: 13, cursor: busy ? 'progress' : 'pointer', opacity: busy ? 0.55 : 1 },
+          }, busy === 'cancel' ? '正在取消…' : '取消问题'),
+          h('button', {
+            type: 'button', disabled: Boolean(busy) || Boolean(form.unsupportedReason), onClick: submit,
+            style: { padding: '7px 15px', borderRadius: 8, border: 'none', background: 'var(--dsw-alias-accent-primary, #8b5cf6)', color: '#fff', fontFamily: 'inherit', fontSize: 13, fontWeight: 600, cursor: busy || form.unsupportedReason ? 'not-allowed' : 'pointer', opacity: busy || form.unsupportedReason ? 0.55 : 1 },
+          }, busy === 'reply' ? '正在提交…' : '提交回答'),
+        ),
+      );
+    }
+
+    function OpenCodeFormDialog() {
+      const [, force] = React.useState(0);
+      React.useEffect(() => {
+        const listener = () => force((value) => value + 1);
+        listeners.add(listener);
+        if (Date.now() - formsLastFetch > 700) void refreshForms();
+        return () => { listeners.delete(listener); };
+      }, []);
+      const overlayForms = pendingForms.filter((form) => form && form.native !== true);
+      if (overlayForms.length === 0) return null;
+      return h('div', {
+        'data-opencode-native-form-backdrop': '',
+        style: { position: 'fixed', inset: 0, zIndex: 2000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 20, background: 'rgba(0,0,0,.46)' },
+      }, h(OpenCodeFormCard, { key: overlayForms[0].id, form: overlayForms[0], total: overlayForms.length }));
+    }
+
     const inject = ['slots', 'uiWorkspace'];
     function apply(ctx) {
       workspaceOpen = ctx.uiWorkspace || (typeof ctx.get === 'function' ? ctx.get('uiWorkspace') : null);
       ctx.effect(() => {
         void refresh();
+        void refreshForms(true);
         const timer = setInterval(() => { void refresh(); }, 2000);
-        return () => { clearInterval(timer); listeners.clear(); };
+        const formTimer = setInterval(() => { void refreshForms(); }, 1000);
+        return () => { clearInterval(timer); clearInterval(formTimer); listeners.clear(); };
       }, 'opencode-native: session badge and new-session data');
       ctx.slots.inject('sidebar.session.row.trailing', () => ctx.slots.register(
         { name: 'sidebar.session.row.trailing', id: 'opencode-native.row-badge', order: 20 },
@@ -321,6 +591,10 @@ window.__ModuleLoader__.load({
       ctx.slots.inject('shell.overlay', () => ctx.slots.register(
         { name: 'shell.overlay', id: 'opencode-native.pending-imports', order: 900 },
         PendingImportsTray,
+      ));
+      ctx.slots.inject('shell.overlay', () => ctx.slots.register(
+        { name: 'shell.overlay', id: 'opencode-native.forms', order: 950 },
+        OpenCodeFormDialog,
       ));
     }
     return { inject, apply };

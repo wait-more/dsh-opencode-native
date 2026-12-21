@@ -16,6 +16,7 @@
 - **OpenCode → DSH**：TUI/手机端产生的新回合会实时镜像为 DSH 原生 turn/step。长回合开始时即展示，assistant 文本、推理和工具步骤持续追加，不重复也不提前结束。
 - **后台任务提示**：识别 OpenCode 后台 shell 任务与后台 `subagent` 的运行、完成状态，在父会话中显示运行/完成提示，并继续镜像自动唤醒的续写。
 - **原生子智能体**：OpenCode 的 `parentID` 子会话会物化为 DSH 原生一次性子智能体（`origin: "subagent"` + 父会话的 `subagent/catalog`）。在父会话右侧“子智能体”面板展开后，可点击查看每个子会话自己的消息、工具步骤与结果；只读，不从 DSH 给子智能体追加消息。目录只写入**已打开**的父会话：冷父会话先记 `catalogPending`，打开时一次批量追加，避免反复发布/销毁父会话导致侧栏闪烁。
+- **OpenCode 提问（Form / Questions）**：识别 OpenCode 2.6 的 pending form，按会话工作目录对账并订阅 `form.created/replied/cancelled`。普通文本/选项/多选/自定义/布尔/数字问题优先映射为 **DSH 原生 `userQuestions` 问答卡**，通过目标 DSH 会话的 live Agent 展示，桌面与手机官方客户端共用同一通道；原生通道无法表达的 `when` 条件字段或 OpenCode 外部组件表单，在桌面端用插件 overlay 模态框兜底。回答通过原服务 `POST .../form/{id}/reply` 回传，原生“跳过”或桌面取消会取消原 form。
 - **实时生命周期**：订阅 OpenCode 原生事件，自动导入新建根会话，同步删除已删会话，无需重启 DSH。
 - **从 DSH 新建 OpenCode 会话**：空白新 DSH 会话的**工作区、模式所在行**右侧插件选项区有紧凑的 `OpenCode 会话` 选项。选中只记录创建意图并切到 OpenCode 模型；发送第一条消息时才在原服务创建真正的 OpenCode 根会话，并绑定到当前 DSH 草稿。
 - **失败提示一致**：OpenCode 返回的模型额度、认证、上游服务等 provider 错误，与 TUI 一样作为可见的 assistant 提示展示，不再把模型侧错误误报成 DSH 协议失败 `ACP_PROMPT_FAILED`。
