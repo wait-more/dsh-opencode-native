@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createAcpRunner, buildLaunchPlan, resolveAgentCwd, openAcpChatSession } from '../src/acp/acp-client.js';
 import { createLocalSubprocess } from './local-subprocess.js';
@@ -55,6 +55,38 @@ await test('launch plan resolves an npm cmd shim to its node entry', async () =>
     assert.deepEqual(plan.argv.slice(-1), ['--acp']);
   } catch {
     // Gemini CLI is optional; the mock path below covers the client itself.
+  }
+});
+
+await test('launch plan resolves a native npm cmd shim directly to its packaged exe', async () => {
+  if (process.platform !== 'win32') return;
+  const dir = mkdtempSync(join(tmpdir(), 'acp-native-shim-'));
+  try {
+    const binDir = join(dir, 'node_modules', '@opencode', 'cli', 'bin');
+    mkdirSync(binDir, { recursive: true });
+    const exe = join(binDir, 'opencode.exe');
+    writeFileSync(exe, 'stub executable');
+    const cmd = join(dir, 'opencode.cmd');
+    writeFileSync(cmd, [
+      '@ECHO off',
+      'SET dp0=%~dp0',
+      'IF EXIST "%dp0%\\node.exe" (',
+      '  SET "_prog=%dp0%\\node.exe"',
+      ') ELSE (',
+      '  SET "_prog=node"',
+      ')',
+      'endLocal & "%dp0%\\node_modules\\@opencode\\cli\\bin\\opencode.exe" %*',
+      '',
+    ].join('\r\n'));
+    // The buggy path preferred this sibling PowerShell shim.
+    writeFileSync(join(dir, 'opencode.ps1'), 'Write-Output "should not run"\r\n');
+    const fakeSubprocess = { resolveExecutable: async () => cmd };
+    const plan = await buildLaunchPlan(fakeSubprocess, 'opencode', ['acp'], {}, 'OpenCode');
+    assert.equal(plan.kind, 'native-shim');
+    assert.deepEqual(plan.argv, [exe, 'acp']);
+    assert.equal(plan.executable, cmd);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

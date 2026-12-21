@@ -121,6 +121,38 @@ function parseNodeShim(cmdPath) {
   return existsSync(script) ? script : null;
 }
 
+/**
+ * Native npm shims (for example OpenCode's `opencode.cmd`) call a packaged
+ * `.exe` directly instead of a Node entry script. Spawn that executable
+ * directly: routing through the sibling `.ps1` pipes stdin through PowerShell
+ * and can delay the ACP initialize response until EOF.
+ */
+function parseNativeShim(cmdPath) {
+  let source;
+  try {
+    source = readFileSync(cmdPath, 'utf8');
+  } catch {
+    return null;
+  }
+  if (source.length > 64 * 1024) return null;
+  const directory = dirname(cmdPath);
+  const pattern = /(?:%dp0%|%~dp0)[\\/]?([^"\r\n]+?\.(?:exe|com))/gi;
+  const candidates = [];
+  let match;
+  while ((match = pattern.exec(source)) !== null) {
+    const relative = match[1].trim();
+    // cmd-shim may first probe a package-local node.exe before invoking the
+    // real binary. Prefer packaged binaries over that launcher probe.
+    if (!/[\\/]node_modules[\\/]/i.test(relative) && /(?:^|[\\/])node\.exe$/i.test(relative)) continue;
+    candidates.push(relative);
+  }
+  for (const relative of candidates.reverse()) {
+    const executable = join(directory, relative);
+    if (existsSync(executable)) return executable;
+  }
+  return null;
+}
+
 function powershellExecutable() {
   const systemRoot = process.env.SystemRoot || process.env.windir || 'C:\\Windows';
   const full = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
@@ -138,8 +170,9 @@ function powershellQuote(value) {
  * Decide the exact argv to spawn for one configured command.
  *
  * On Windows `resolveExecutable` may return a `.cmd`/`.bat` shim, which Node
- * cannot spawn directly. Prefer the shim's Node entry script, then a sibling
- * PowerShell script, then a conservative PowerShell invocation.
+ * cannot spawn directly. Prefer the shim's Node entry script, then a native
+ * packaged executable, then a sibling PowerShell script, then a conservative
+ * PowerShell invocation.
  */
 export async function buildLaunchPlan(subprocess, command, args, env, label) {
   if (typeof command !== 'string' || command.trim().length === 0) {
@@ -168,6 +201,14 @@ export async function buildLaunchPlan(subprocess, command, args, env, label) {
       argv: [process.execPath, shimScript, ...normalizedArgs],
       executable,
       kind: 'node-shim',
+    };
+  }
+  const nativeExecutable = parseNativeShim(executable);
+  if (nativeExecutable !== null) {
+    return {
+      argv: [nativeExecutable, ...normalizedArgs],
+      executable,
+      kind: 'native-shim',
     };
   }
   const sibling = executable.slice(0, -extension.length) + '.ps1';
