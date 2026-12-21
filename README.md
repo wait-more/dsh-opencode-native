@@ -14,7 +14,7 @@
 - **原生可发现**：DSH 中拥有真正的工作区归属、原始标题、历史、搜索、投影和事件，其他插件可像普通会话一样发现。侧栏只用专用青紫双卡片图标标识，不改标题文字。
 - **DSH → OpenCode**：DSH 发出的用户消息直接进入同一个 OpenCode 会话，由 OpenCode 的模型、工具、权限、上下文与压缩执行；模型切换也发回原会话。
 - **OpenCode → DSH**：TUI/手机端产生的新回合会实时镜像为 DSH 原生 turn/step。长回合开始时即展示，assistant 文本、推理和工具步骤持续追加，不重复也不提前结束。
-- **后台任务提示**：识别 OpenCode 后台 shell 任务与后台 `subagent` 的运行、完成状态，在父会话中显示运行/完成提示，并继续镜像自动唤醒的续写。
+- **原生后台任务**：OpenCode 后台 shell 通过 `/api/experimental/job` 发现，并以 DSH 原生 job 显示在右侧“后台任务”面板，支持实时输出、退出码和用户停止转发到 OpenCode。后台完成后父会话的自动唤醒续写仍会镜像；不再向时间线写入运行/完成文字提示。后台 `subagent` 仍按其原生子智能体/自动续写链路处理。
 - **原生子智能体**：OpenCode 的 `parentID` 子会话会物化为 DSH 原生一次性子智能体（`origin: "subagent"` + 父会话的 `subagent/catalog`）。在父会话右侧“子智能体”面板展开后，可点击查看每个子会话自己的消息、工具步骤与结果；只读，不从 DSH 给子智能体追加消息。目录只写入**已打开**的父会话：冷父会话先记 `catalogPending`，打开时一次批量追加，避免反复发布/销毁父会话导致侧栏闪烁。
 - **OpenCode 提问（Form / Questions）**：识别 OpenCode 2.6 的 pending form，按会话工作目录对账并订阅 `form.created/replied/cancelled`。普通文本/选项/多选/自定义/布尔/数字问题优先映射为 **DSH 原生 `userQuestions` 问答卡**，通过目标 DSH 会话的 live Agent 展示，桌面与手机官方客户端共用同一通道；原生通道无法表达的 `when` 条件字段或 OpenCode 外部组件表单，在桌面端用插件 overlay 模态框兜底。回答通过原服务 `POST .../form/{id}/reply` 回传，原生“跳过”或桌面取消会取消原 form。
 - **实时生命周期**：订阅 OpenCode 原生事件，自动导入新建根会话，同步删除已删会话，无需重启 DSH。

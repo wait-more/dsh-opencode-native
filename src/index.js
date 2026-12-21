@@ -38,6 +38,7 @@ import { withSessionMapLock } from './opencode/map-lock.js';
 import { resolveImportConcurrency } from './opencode/concurrency.js';
 import { createFormService, FormServiceError } from './opencode/forms.js';
 import { createNativeQuestionBridge } from './opencode/native-questions.js';
+import { createNativeShellJobBridge } from './opencode/native-jobs.js';
 
 const PREFIX = '/acp-agents';
 const BODY_LIMIT = 1024 * 1024;
@@ -218,6 +219,7 @@ export function apply(ctx) {
   const manager = createAcpManager(ctx);
   let mirrorWorker = null;
   let formService = null;
+  let nativeShellJobs = null;
   const nativeQuestionBridge = createNativeQuestionBridge({ ctx, logger: ctx.logger ?? console });
   let importQueue = null;
   let unloading = false;
@@ -255,6 +257,8 @@ export function apply(ctx) {
     mirrorWorker.start();
     formService = createFormService({ client, env: process.env, logger: ctx.logger ?? console, nativeBridge: nativeQuestionBridge });
     formService.start();
+    nativeShellJobs = createNativeShellJobBridge({ ctx, client, env: process.env, logger: ctx.logger ?? console, releaseSession: (dshSessionId) => mirrorWorker.releaseNativeSession(dshSessionId) });
+    nativeShellJobs.start();
       return null;
     }
     // Lazy startup: discover every root first so pending rows can appear
@@ -292,6 +296,8 @@ export function apply(ctx) {
     mirrorWorker.start();
     formService = createFormService({ client, env: process.env, logger: ctx.logger ?? console, nativeBridge: nativeQuestionBridge });
     formService.start();
+    nativeShellJobs = createNativeShellJobBridge({ ctx, client, env: process.env, logger: ctx.logger ?? console, releaseSession: (dshSessionId) => mirrorWorker.releaseNativeSession(dshSessionId) });
+    nativeShellJobs.start();
   })().catch((error) => {
     if (unloading) return null;
     ctx.logger?.warn?.(`[opencode-native] initialization failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -669,6 +675,7 @@ export function apply(ctx) {
       try { disposeFormReplyRoute(); } catch { /* ignore */ }
       try { disposeFormCancelRoute(); } catch { /* ignore */ }
       try { formService?.stop(); } catch { /* ignore */ }
+      try { nativeShellJobs?.stop(); } catch { /* ignore */ }
       try { mirrorWorker?.stop(); } catch { /* ignore */ }
       try { importQueue?.stop(); } catch { /* ignore */ }
       // Wait for an in-flight startup bootstrap before clearing derived data,

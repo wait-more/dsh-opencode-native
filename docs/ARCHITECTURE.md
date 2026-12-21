@@ -51,8 +51,9 @@ cwd、模型、历史、搜索、projection 与事件都通过 DSH 公共 API �
 │     ├─ native-questions.js OpenCode Form → DSH AskUserQuestion 原生问答桥
 │     ├─ execution.js       DSH→原服务 prompt/模型选择与进度回传
 │     ├─ mirror.js          完整回合边界判断与事件游标
-│     ├─ mirror-worker.js   OpenCode→DSH 实时镜像、后台任务提示、生命周期对账
-│     ├─ background.js      后台 shell / subagent 运行/完成提示提取
+│     ├─ mirror-worker.js   OpenCode→DSH 实时镜像、后台唤醒、生命周期对账
+│     ├─ background.js      后台 shell / subagent 状态识别（用于唤醒与子会话发现）
+│     ├─ native-jobs.js     OpenCode 后台 shell → DSH 原生 jobs 面板/输出/停止桥
 │     ├─ deletion.js        已确认删除后的 DSH 原生清理
 │     └─ label.js           干净标题（不添加 OC 文字前缀）
 ├─ test/opencode/           本项目新增模块测试
@@ -121,7 +122,11 @@ cwd、ACP record 保存成功后清理意图并让现有连接载入同一个 Op
 `opencode/mirror-worker.js` 每约 1.5 秒读取原服务新消息：
 
 - 只在完整回合边界消费；外部长回合开始即创建原生 DSH turn，并按步骤实时追加；
-- 模型/工具/后台任务提示映射为独立 assistant step；
+- 模型/工具映射为独立 assistant step；后台任务不再写入文字提示 step，而由原生
+  `native-jobs.js` 桥接到 DSH `ctx.jobs`：任务归属目标 DSH Session，输出来自
+  OpenCode `/api/shell/{id}/output` 游标分页，状态/退出码来自 `/api/shell/{id}`；
+  仅用户点击 DSH 停止时转发 OpenCode `DELETE /api/shell/{id}`，DSH teardown 只解除镜像
+  不杀 OpenCode 进程。synthetic 仍作为完成唤醒信号，用来开启续写 turn。
 - 后台 `subagent` tool part（`metadata.status: "running"`、`metadata.sessionID`）记录为
   运行提示并优先物化其子会话；父会话的 `synthetic` 完成消息显示对应子 agent 的完成/
   状态更新提示，现有自动唤醒续写继续走同一镜像循环；

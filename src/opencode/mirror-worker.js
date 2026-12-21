@@ -7,7 +7,7 @@ import { dataDir, loadSessionMap, saveSessionMap } from './session-map.js'
 import { advanceCursor, canMirrorExternally, newMessagesAfterCursor } from './mirror.js'
 import { translateOpenCodeMessages } from './native-materialize.js'
 import { subscribeAcpTurns } from '../mirror-events.js'
-import { backgroundCompletionHint, backgroundJobIdOf, backgroundRunningHint, runningBackgroundJobsFromMessage } from './background.js'
+import { backgroundCompletionHint, backgroundJobIdOf, runningBackgroundJobsFromMessage } from './background.js'
 import { streamOpenCodeEvents } from './events.js'
 import { confirmOpenCodeDeleted, deleteNativeSession } from './deletion.js'
 import { bootstrapOpenCodeNative } from './bootstrap.js'
@@ -103,24 +103,12 @@ export async function appendExternalTurnStart(ctx, dshSessionId, userMessage, { 
     const turn = maxTurnOf(session) + 1
     if (userMessage.type === 'synthetic') {
       // OpenCode's background job completion wakes the same session without a
-      // user message. Show a visible completion hint as step 1; the actual
-      // continuation assistant/tool steps start at step 2.
+      // user message. Open an empty native turn; the actual continuation
+      // assistant/tool steps arrive as ordinary mirrored steps. Background
+      // tasks are represented by the native jobs panel, not text hints.
       const hint = backgroundCompletionHint(userMessage)
       if (!hint) return null
       session.append('turn/start', { turn })
-      session.append('step/start', { turn, step: 1 })
-      session.append('assistant/message', {
-        turn,
-        step: 1,
-        message: {
-          role: 'assistant',
-          content: [{ type: 'text', text: hint }],
-          source: { kind: 'model', provider, model: 'opencode-background' },
-          id: randomUUID(),
-        },
-        stream: [],
-      }, { surfaceOp: 'append' })
-      session.append('step/end', { turn, step: 1 })
       await ctx.sessions.flush(session)
       return turn
     }
@@ -182,26 +170,7 @@ export async function appendExternalStep(ctx, dshSessionId, assistantMessage, { 
     }
     if (!wrote) return false
     session.append('step/end', { turn, step })
-    if (isFinal) {
-      const pendingHint = backgroundRunningHint(pendingBackgroundIds)
-      if (pendingHint) {
-        const hintStep = step + 1
-        session.append('step/start', { turn, step: hintStep })
-        session.append('assistant/message', {
-          turn,
-          step: hintStep,
-          message: {
-            role: 'assistant',
-            content: [{ type: 'text', text: pendingHint }],
-            source: { kind: 'model', provider, model: 'opencode-background' },
-            id: randomUUID(),
-          },
-          stream: [],
-        }, { surfaceOp: 'append' })
-        session.append('step/end', { turn, step: hintStep })
-      }
-      session.append('turn/end', { turn, reason: 'completed' })
-    }
+    if (isFinal) session.append('turn/end', { turn, reason: 'completed' })
     await ctx.sessions.flush(session)
     return isFinal
   }, liveSessions)
@@ -213,24 +182,6 @@ export async function closeExternalOpenTurn(ctx, dshSessionId, { turn, step, ste
   return withWritableNativeSession(ctx, dshSessionId, async (session) => {
     if (stepOpen && Number.isInteger(step)) {
       session.append('step/end', { turn, step })
-      if (backgroundRunningHint(pendingBackgroundIds)) step += 1
-    }
-    const pendingHint = backgroundRunningHint(pendingBackgroundIds)
-    if (pendingHint) {
-      const hintStep = Number.isInteger(step) ? step : 1
-      session.append('step/start', { turn, step: hintStep })
-      session.append('assistant/message', {
-        turn,
-        step: hintStep,
-        message: {
-          role: 'assistant',
-          content: [{ type: 'text', text: pendingHint }],
-          source: { kind: 'model', provider: 'acp-opencode', model: 'opencode-background' },
-          id: randomUUID(),
-        },
-        stream: [],
-      }, { surfaceOp: 'append' })
-      session.append('step/end', { turn, step: hintStep })
     }
     session.append('turn/end', { turn, reason: 'completed' })
     await ctx.sessions.flush(session)
@@ -367,6 +318,31 @@ export function createMirrorWorker({
       hint: job,
       priority: true,
     })
+  }
+
+  async function recoverStaleOpenTurn(mapping) {
+    if (!Number.isInteger(mapping?.mirrorOpenTurn) || typeof ctx?.sessionData?.open !== 'function') return false
+    let events = []
+    try {
+      const data = await ctx.sessionData.open(mapping.dshSessionId, { mode: 'read' })
+      events = typeof data.snapshotEvents === 'function' ? data.snapshotEvents() : []
+      if (typeof data.close === 'function') await data.close()
+    } catch { return false }
+    let open = false
+    const turn = mapping.mirrorOpenTurn
+    for (const event of events) {
+      if (!event || !event.data || event.data.turn !== turn) continue
+      if (event.type === 'turn/start') open = true
+      else if (event.type === 'turn/end') open = false
+    }
+    if (open) return false
+    const seen = Array.isArray(mapping.mirrorOpenSeen) ? mapping.mirrorOpenSeen.filter((id) => typeof id === 'string' && id.length > 0) : []
+    if (seen.length > 0) mapping.lastMirroredMessageId = seen[seen.length - 1]
+    delete mapping.mirrorOpenTurn
+    delete mapping.mirrorOpenStep
+    delete mapping.mirrorStepOpen
+    delete mapping.mirrorOpenSeen
+    return true
   }
 
   async function flushPendingSubagentCatalogs(map) {
@@ -568,6 +544,10 @@ export function createMirrorWorker({
           const runningBackground = Array.isArray(parent?.mirrorBackgroundJobs) && parent.mirrorBackgroundJobs.includes(ocId)
           if (!runningBackground) continue
         }
+        if (await recoverStaleOpenTurn(mapping)) {
+          dirty = true
+          logger.warn?.(`[opencode-native] dropped stale open mirror turn for ${ocId}`)
+        }
         const dshId = mapping.dshSessionId
         try {
           // DSH-originated ACP turn: DSH already wrote its own transcript.
@@ -713,7 +693,7 @@ export function createMirrorWorker({
               const turn = await openTurn(ctx, dshId, starter, { provider: 'acp-opencode', liveSessions })
               if (Number.isInteger(turn)) {
                 mapping.mirrorOpenTurn = turn
-                mapping.mirrorOpenStep = syntheticWake ? 2 : 1
+                mapping.mirrorOpenStep = 1
                 mapping.mirrorStepOpen = !syntheticWake
                 mapping.mirrorOpenSeen = []
                 dirty = true
@@ -747,6 +727,11 @@ export function createMirrorWorker({
 
   return {
     tick,
+    async releaseNativeSession(dshSessionId) {
+      if (!releaseLiveSession(dshSessionId, liveSessions)) return false
+      await republishNativeRow(ctx, dshSessionId, logger)
+      return true
+    },
     async drain() {
       await Promise.allSettled([...activeChildImports.values()].map((entry) => entry.task))
     },

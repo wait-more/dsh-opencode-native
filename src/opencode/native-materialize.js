@@ -6,7 +6,6 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { backgroundCompletionHint, backgroundJobIdOf, backgroundRunningHint, runningBackgroundJobsFromMessage } from './background.js'
 import { openCodeFailureText } from './failure.js'
 
 function textPart(part) {
@@ -56,8 +55,6 @@ export function translateOpenCodeMessages(messages, {
   let stepHasAssistant = false
   let systemHeadInserted = false
   const id = () => randomUUID()
-  const pendingBackground = new Map()
-  const backgroundHinted = new Set()
 
   const closeStep = () => {
     if (!open) return
@@ -96,25 +93,6 @@ export function translateOpenCodeMessages(messages, {
     open = false
     stepHasAssistant = false
   }
-  const appendHintStep = (text, model = 'opencode-background') => {
-    if (!text) return
-    if (turn === 0) beginTurn()
-    if (!open) openStep(1)
-    else if (stepHasAssistant) { closeStep(); openStep(step + 1) }
-    events.push(['assistant/message', {
-      turn,
-      step,
-      message: {
-        role: 'assistant',
-        content: [{ type: 'text', text }],
-        source: { kind: 'model', provider, model },
-        id: id(),
-      },
-      stream: [],
-    }, { surfaceOp: 'append' }])
-    stepHasAssistant = true
-  }
-
   for (const message of messages || []) {
     if (!message || typeof message !== 'object') continue
     if (message.type === 'user') {
@@ -131,25 +109,7 @@ export function translateOpenCodeMessages(messages, {
       }, { surfaceOp: 'append' }])
       continue
     }
-    if (message.type === 'synthetic') {
-      const hint = backgroundCompletionHint(message)
-      if (!hint) continue
-      const jobId = backgroundJobIdOf(message)
-      if (jobId) {
-        pendingBackground.delete(jobId)
-        backgroundHinted.delete(jobId)
-      }
-      appendHintStep(hint)
-      continue
-    }
-    if (message.type === 'idle') {
-      const unannounced = [...pendingBackground.values()].filter((job) => !backgroundHinted.has(job.id))
-      if (unannounced.length > 0) {
-        for (const job of unannounced) backgroundHinted.add(job.id)
-        appendHintStep(backgroundRunningHint(unannounced))
-      }
-      continue
-    }
+    if (message.type === 'synthetic' || message.type === 'idle') continue
     if (message.type !== 'assistant') continue
     // One OpenCode model/tool step maps to one native DSH step. Its assistant
     // text/tool-call blocks are followed immediately by that step's tool
@@ -181,7 +141,6 @@ export function translateOpenCodeMessages(messages, {
     const failureText = openCodeFailureText(message)
     if (failureText) blocks.push({ type: 'text', text: failureText })
     if (blocks.length === 0) continue
-    for (const job of runningBackgroundJobsFromMessage(message)) pendingBackground.set(job.id, job)
     if (turn === 0) beginTurn()
     if (!open) openStep(1)
     else if (stepHasAssistant) { closeStep(); openStep(step + 1) }

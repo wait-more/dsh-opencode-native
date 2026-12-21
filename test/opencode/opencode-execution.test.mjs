@@ -50,7 +50,7 @@ test('original-server transport posts real prompt to same session and streams to
   assert.ok(updates.some((u) => u.sessionUpdate === 'agent_message_chunk' && u.content.text === '已经改好。'))
 })
 
-test('transport reports running background job at first idle and returns exact idle cursor for later wake', async () => {
+test('transport omits background text hints at first idle and returns exact idle cursor for later wake', async () => {
   const oldIdle = { id: 'oldIdle', type: 'idle', time: { created: 1 } }
   const user = { id: 'u-bg', type: 'user', time: { created: 100 }, text: '生成片子' }
   const bgStep = { id: 'bg-step', type: 'assistant', finish: 'tool-calls', time: { created: 101, completed: 102 }, content: [{
@@ -78,7 +78,7 @@ test('transport reports running background job at first idle and returns exact i
   assert.ok(!calls.some((c) => c.path.endsWith('/model')))
   const finalChunk = updates.filter((u) => u.sessionUpdate === 'agent_message_chunk').map((u) => u.content.text).join('')
   assert.match(finalChunk, /出片后验收。/)
-  assert.match(finalChunk, /后台任务运行中 · sh_bg1/)
+  assert.doesNotMatch(finalChunk, /后台任务运行中|⏳/)
 })
 
 test('provider quota failure is shown as a normal assistant notice, not an ACP protocol error', async () => {

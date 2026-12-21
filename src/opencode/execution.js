@@ -9,7 +9,6 @@
 
 import { readOpenCodeService } from './source.js'
 import { newMessagesAfterCursor } from './mirror.js'
-import { backgroundRunningHint, runningBackgroundJobsFromMessage } from './background.js'
 import { openCodeFailureText } from './failure.js'
 
 const sleep = (ms, signal) => new Promise((resolve, reject) => {
@@ -95,8 +94,6 @@ export async function runOpenCodeOriginalTurn({ ocSessionId, promptText, model, 
 
   const emit = typeof sink === 'function' ? sink : () => {}
   const seen = new Map()
-  const pendingBackground = new Map()
-  const announcedBackground = new Set()
   const emitMessages = (data) => {
     let fresh = baselineId ? newMessagesAfterCursor(data, baselineId) : []
     if (fresh === null) fresh = []
@@ -104,7 +101,6 @@ export async function runOpenCodeOriginalTurn({ ocSessionId, promptText, model, 
     const turnMessages = idleIndex >= 0 ? fresh.slice(0, idleIndex + 1) : fresh
     for (const message of turnMessages) {
       if (!message || message.type !== 'assistant' || !Array.isArray(message.content)) continue
-      for (const job of runningBackgroundJobsFromMessage(message)) pendingBackground.set(job.id, job)
       let state = seen.get(message.id)
       if (!state) {
         state = { reasoning: 0, text: 0, tools: new Map(), failure: false }
@@ -176,11 +172,6 @@ export async function runOpenCodeOriginalTurn({ ocSessionId, promptText, model, 
           }
           const reason = idle.error?.message || assistant?.error?.message || 'OpenCode turn failed'
           throw new Error(reason)
-        }
-        const runningJobs = [...pendingBackground.values()].filter((job) => !announcedBackground.has(job.id))
-        if (runningJobs.length > 0) {
-          for (const job of runningJobs) announcedBackground.add(job.id)
-          emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `\n\n${backgroundRunningHint(runningJobs)}` } })
         }
         return { outcome: { stopReason: 'end_turn' }, note: null, lastMessageId: typeof idle.id === 'string' ? idle.id : null }
       }

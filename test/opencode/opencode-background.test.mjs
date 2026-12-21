@@ -37,27 +37,26 @@ test('recognizes running background shell job and completion synthetic wake', ()
   assert.equal(backgroundCompletionHint({ type: 'synthetic', text: 'Code Mode catalog updated' }), '')
 })
 
-test('translation shows running hint at first idle and completion hint before auto-continuation', () => {
+test('translation emits no background text hints while preserving the real continuation messages', () => {
   const events = translateOpenCodeMessages([
     { type: 'user', text: '生成片子' }, runningMessage, finalBeforeJob, { type: 'idle', outcome: 'succeeded' },
     synthetic, finalAfterJob, { type: 'idle', outcome: 'succeeded' },
   ])
   const assistantTexts = events.filter(([type]) => type === 'assistant/message').map(([, data]) => data.message.content.map((block) => block.text || '').join(''))
   assert.ok(assistantTexts.includes('已提交后台，出片后验收。'))
-  assert.ok(assistantTexts.some((text) => /后台任务运行中/.test(text) && text.includes(jobId)))
-  assert.ok(assistantTexts.some((text) => /后台任务完成/.test(text) && text.includes(jobId)))
   assert.ok(assistantTexts.includes('后台任务完成，已验收。'))
+  assert.ok(!assistantTexts.some((text) => text.includes(jobId) || /⏳|🔔/.test(text)))
   assert.equal(events.filter(([type]) => type === 'turn/start').length, 1)
   assert.equal(events.filter(([type]) => type === 'system/message').length, 1)
   assert.ok(events.at(-1)[0] === 'turn/end')
 })
 
-test('non-zero background exit is visible and normal synthetic metadata remains ignored', () => {
+test('non-zero background synthetic is recognized for wake-up but omitted from visible translation', () => {
   const failed = { ...synthetic, metadata: { ...synthetic.metadata, exit: 7 } }
   assert.match(backgroundCompletionHint(failed), /exit 7/)
   const events = translateOpenCodeMessages([{ type: 'user', text: 'u' }, failed, { type: 'synthetic', text: 'ordinary metadata' }, { type: 'idle' }])
   const texts = events.filter(([type]) => type === 'assistant/message').map(([, data]) => data.message.content[0].text)
-  assert.equal(texts.filter((text) => /exit 7/.test(text)).length, 1)
+  assert.equal(texts.length, 0)
   assert.equal(texts.filter((text) => /ordinary metadata/.test(text)).length, 0)
 })
 
@@ -106,7 +105,7 @@ test('recognizes running background subagents and does not misreport their compl
   assert.equal(backgroundCompletionHint({ ...subagentSynthetic, metadata: { ...subagentSynthetic.metadata, state: 'error' } }).includes('状态更新'), true)
 })
 
-test('multiple background subagents are shown while running and completion wakes only the finished child', () => {
+test('multiple background subagents still have recognition metadata but no visible text hints', () => {
   const jobs = [...runningBackgroundJobsFromMessage(runningSubagent), ...runningBackgroundJobsFromMessage(secondRunningSubagent)]
   const hint = backgroundRunningHint(jobs)
   assert.match(hint, /E33 分镜脚本撰写/)
@@ -117,7 +116,5 @@ test('multiple background subagents are shown while running and completion wakes
     subagentSynthetic, finalAfterJob, { type: 'idle', outcome: 'succeeded' },
   ])
   const assistantTexts = events.filter(([type]) => type === 'assistant/message').map(([, data]) => data.message.content.map((block) => block.text || '').join(''))
-  assert.ok(assistantTexts.some((text) => /后台子 agent 运行中/.test(text) && text.includes('E33 分镜脚本撰写') && text.includes('E31 分镜脚本撰写')))
-  assert.ok(assistantTexts.some((text) => /后台子 agent 完成/.test(text) && text.includes(subagentId)))
-  assert.ok(!assistantTexts.some((text) => /🔔 后台任务完成/.test(text)))
+  assert.ok(!assistantTexts.some((text) => text.includes(subagentId) || /⏳|🔔/.test(text)))
 })

@@ -141,7 +141,7 @@ test('DSH-originated turn uses exact idle cursor so a later background wake is n
     assert.deepEqual(events, ['open:synthetic'])
     saved = (await loadSessionMap(undefined, env)).get(oc)
     assert.equal(saved.mirrorOpenTurn, 9)
-    assert.equal(saved.mirrorOpenStep, 2)
+    assert.equal(saved.mirrorOpenStep, 1)
     assert.equal(Boolean(saved.mirrorStepOpen), false)
     worker.stop()
   } finally { await rm(dir, { recursive: true, force: true }) }
@@ -197,7 +197,7 @@ test('external live turn launching background job carries pending id to final st
     assert.deepEqual(events.at(-1), 'open:synthetic')
     saved = (await loadSessionMap(undefined, env)).get(oc)
     assert.equal(saved.mirrorOpenTurn, 8)
-    assert.equal(saved.mirrorOpenStep, 2)
+    assert.equal(saved.mirrorOpenStep, 1)
     assert.equal(saved.mirrorBackgroundJobs, undefined)
     worker.stop()
   } finally { await rm(dir, { recursive: true, force: true }) }

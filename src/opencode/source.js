@@ -155,9 +155,42 @@ export function createOpenCodeClient(service, options = {}) {
     return true
   }
 
+  async function listShellJobs(signal) {
+    const body = await getJson('/api/experimental/job?kind=shell', signal)
+    return Array.isArray(body?.data) ? body.data : []
+  }
+
+  async function listShells({ directory = null, signal } = {}) {
+    const query = typeof directory === 'string' && directory.length > 0 ? `?location%5Bdirectory%5D=${encodeURIComponent(directory)}` : ''
+    const body = await getJson(`/api/shell${query}`, signal)
+    return Array.isArray(body?.data) ? body.data : []
+  }
+
+  async function getShell(id, { directory = null, signal } = {}) {
+    const query = typeof directory === 'string' && directory.length > 0 ? `?location%5Bdirectory%5D=${encodeURIComponent(directory)}` : ''
+    const body = await getJson(`/api/shell/${encodeURIComponent(id)}${query}`, signal)
+    return body?.data && typeof body.data === 'object' ? body.data : null
+  }
+
+  async function getShellOutput(id, { directory = null, cursor = 0, limit = 65536, signal } = {}) {
+    const params = []
+    if (typeof directory === 'string' && directory.length > 0) params.push(`location%5Bdirectory%5D=${encodeURIComponent(directory)}`)
+    params.push(`cursor=${encodeURIComponent(String(cursor))}`)
+    params.push(`limit=${encodeURIComponent(String(limit))}`)
+    const body = await getJson(`/api/shell/${encodeURIComponent(id)}/output?${params.join('&')}`, signal)
+    return body?.data && typeof body.data === 'object' ? body.data : null
+  }
+
+  async function cancelShell(id, { directory = null, signal } = {}) {
+    const query = typeof directory === 'string' && directory.length > 0 ? `?location%5Bdirectory%5D=${encodeURIComponent(directory)}` : ''
+    await requestJson('DELETE', `/api/shell/${encodeURIComponent(id)}${query}`, { allowEmpty: true, signal })
+    return true
+  }
+
   return {
     service: { ...service }, listSessions, listRootSessions, getSession, getRecentMessages, fetchAllMessages, createSession, deleteSession,
     listForms, listSessionForms, replyForm, cancelForm,
+    listShellJobs, listShells, getShell, getShellOutput, cancelShell,
   }
 }
 
