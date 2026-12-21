@@ -83,6 +83,17 @@ function isGenuineUserMessage(message) {
   return kind === undefined || kind === 'user';
 }
 
+/**
+ * A real DSH submission carries the RPC id on source (`kind: 'user', rpcId`).
+ * OpenCode mirror writes plain `kind: 'user'` history messages without one.
+ * Messages without a source are accepted for minimal/legacy callers.
+ */
+function isDshSubmittedUserMessage(message) {
+  if (!isGenuineUserMessage(message)) return false;
+  if (!message.source || typeof message.source !== 'object') return true;
+  return typeof message.source.rpcId === 'string' && message.source.rpcId.length > 0;
+}
+
 function messageKey(message) {
   if (message === null || typeof message !== 'object') return '';
   const id = text(message.id);
@@ -1083,6 +1094,28 @@ export function createAcpChatProvider({
     const messages = Array.isArray(options.messages) ? options.messages : [];
     const users = messages.filter((message) => isGenuineUserMessage(message) && messageContentText(message).trim().length > 0);
     if (users.length === 0) return { error: 'ACP chat needs a text user message.' };
+    // OpenCode owns the actual conversation and may receive prompts from the
+    // TUI/mobile directly. The mirror writes those into the DSH transcript so
+    // they become visible, but they are not queued DSH prompts. Only messages
+    // carrying an RPC id (or minimal callers without a source) are new DSH
+    // submissions; never merge plain mirrored history into this prompt.
+    if (connection.agent && connection.agent.id === 'opencode') {
+      for (const message of users) {
+        if (!isDshSubmittedUserMessage(message)) connection.sentKeys.add(messageKey(message));
+      }
+      const submitted = users.filter(isDshSubmittedUserMessage);
+      const candidates = submitted.length > 0 ? submitted : [users[users.length - 1]];
+      const resumedFresh = connection.resumed && !connection.hasPrompted;
+      if (resumedFresh) {
+        for (const message of candidates.slice(0, -1)) connection.sentKeys.add(messageKey(message));
+      }
+      const fresh = candidates.filter((message) => !connection.sentKeys.has(messageKey(message)));
+      const selected = resumedFresh ? [candidates[candidates.length - 1]] : fresh.length > 0 ? fresh : [candidates[candidates.length - 1]];
+      const textPart = selected.map(messageContentText).join('\n\n').trim();
+      if (textPart.length === 0) return { error: 'OpenCode chat needs a text user message.' };
+      return { text: textPart, keys: selected.map(messageKey), fresh: fresh.length > 0 };
+    }
+    const latestUser = users[users.length - 1];
     // A resumed agent already owns every earlier turn. Re-sending them would
     // duplicate the whole conversation, so only the newest user message goes
     // out and the older keys are marked as already delivered.

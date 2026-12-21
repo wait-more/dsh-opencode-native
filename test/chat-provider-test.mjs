@@ -151,7 +151,7 @@ function readLog(path) {
 }
 
 /** Isolated provider + LLM registry + record store for lifecycle tests. */
-function createRig({ env = {}, cap = 5, records = new Map() } = {}) {
+function createRig({ env = {}, cap = 5, records = new Map(), agentId = 'mock', bindOpenCodeSession } = {}) {
   const rigEvents = [];
   const rigLlm = {
     registered: null,
@@ -169,7 +169,7 @@ function createRig({ env = {}, cap = 5, records = new Map() } = {}) {
       return this.registered ? [...this.registered.providers] : [];
     },
   };
-  const rigAgents = [{ ...agents[0], env }];
+  const rigAgents = [{ ...agents[0], id: agentId, env }];
   const rigCtx = {
     logger: { info() {}, warn() {}, debug() {} },
     get(name) {
@@ -203,6 +203,7 @@ function createRig({ env = {}, cap = 5, records = new Map() } = {}) {
     forgetSession: (id) => {
       records.delete(id);
     },
+    bindOpenCodeSession: bindOpenCodeSession ?? (async () => {}),
     maxIdleConnections: () => rig.cap,
     now: () => {
       rig.clock += 1;
@@ -213,7 +214,7 @@ function createRig({ env = {}, cap = 5, records = new Map() } = {}) {
   rig.prompt = async (sessionId, messages, extra = {}) => {
     const chunks = [];
     for await (const chunk of rig.provider.stream({
-      provider: 'acp-mock',
+      provider: `acp-${agentId}`,
       model: 'default',
       messages,
       sessionId,
@@ -272,6 +273,31 @@ await test('sends only genuine user input, not DSH runtime reminders appended as
   assert.match(answer, /改一下 E13 的 B2 shot2/);
   assert.doesNotMatch(answer, /Time sampled|fresh PTC environment/);
   rig.disposeSession('reminder-session');
+});
+
+await test('OpenCode sends only new DSH submissions, never mirrored TUI/mobile user history', async () => {
+  const logPath = join(cwd, 'opencode-mirrored-history.log');
+  const rig = createRig({ env: { MOCK_ACP_LOG: logPath }, cap: 5, agentId: 'opencode' });
+  try {
+    const mirrored = [
+      { id: 'mirror-1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '@aireel-produce E15的B6灰角兽变成马的样子了' }] },
+      { id: 'mirror-2', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '@aireel-produce E15的B6出现了两个小满' }] },
+      { id: 'mirror-3', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'E15的B10站位不对' }] },
+    ];
+    const first = { id: 'dsh-rpc-1', role: 'user', source: { kind: 'user', rpcId: '22d779b0-df2f-4fb6-8ed0-813dd3b84002' }, content: [{ type: 'text', text: 'E15的B1加旁白' }] };
+    const firstChunks = await rig.prompt('s', [...mirrored, first]);
+    assert.equal(finishOf(firstChunks).kind, 'stop');
+    const second = { id: 'dsh-rpc-2', role: 'user', source: { kind: 'user', rpcId: 'mobile:mobile-1797848633722-je7bq48l' }, content: [{ type: 'text', text: '只改B2' }] };
+    const secondChunks = await rig.prompt('s', [...mirrored, first, second]);
+    assert.equal(finishOf(secondChunks).kind, 'stop');
+    const prompts = readLog(logPath).filter((entry) => entry.method === 'session/prompt');
+    assert.equal(prompts[0].text, 'E15的B1加旁白');
+    assert.equal(prompts[1].text, '只改B2');
+    assert.ok(prompts.every((entry) => !entry.text.includes('E15的B6') && !entry.text.includes('E15的B10')));
+    rig.disposeSession('s');
+  } finally {
+    await rig.provider.dispose();
+  }
 });
 
 await test('a selected model is applied with set_config_option', async () => {
