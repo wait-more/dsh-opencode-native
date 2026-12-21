@@ -428,6 +428,28 @@ await test('session mappings round-trip, stay bounded, and never carry env value
   assert.equal(normalizeSessionRecord({}, 'acp-ephemeral-123'), null);
 });
 
+await test('forced model refresh probes the ACP agent and republishes its catalog', async () => {
+  let state = await manager.state();
+  if (state.config.agents.length === 0) {
+    state = await manager.saveAgent({
+      name: 'Mock ACP Refresh',
+      command: process.execPath,
+      args: [mock],
+      enabled: true,
+      permission: 'allow',
+      source: 'manual',
+    });
+  }
+  const agentId = state.config.agents[0].id;
+  const provider = `acp-${agentId}`;
+  const refreshed = await manager.refreshModels(provider);
+  assert.equal(refreshed.ok, true, refreshed.error || '');
+  const models = await manager.listModels(provider);
+  assert.ok(models.some((model) => model.id === 'default'));
+  assert.ok(models.some((model) => model.id === 'mock-1'));
+  assert.equal((await manager.refreshModels('acp-does-not-exist')).ok, false);
+});
+
 await manager.dispose();
 rmSync(home, { recursive: true, force: true });
 rmSync(cwd, { recursive: true, force: true });

@@ -141,10 +141,37 @@ async function resolveAgent(ctx, sessionId) {
 /** Prefer the last discovered OpenCode model, then the first advertised one. */
 export async function chooseOpenCodeDefaultModel(manager) {
   if (!manager || typeof manager.listModels !== 'function') throw new Error('OpenCode model catalog is unavailable')
-  const models = (await manager.listModels(OPEN_CODE_PROVIDER))
+  const selectableModels = async () => (await manager.listModels(OPEN_CODE_PROVIDER))
     .map((entry) => text(entry && (entry.id ?? entry.value)))
     .filter((id) => id.length > 0 && id !== 'default')
-  if (models.length === 0) throw new Error('OpenCode model catalog is empty')
+  let probeError = ''
+  let probed = false
+  if (typeof manager.refreshModels === 'function') {
+    probed = true
+    try {
+      const refreshed = await manager.refreshModels(OPEN_CODE_PROVIDER)
+      if (refreshed && refreshed.ok === false) probeError = text(refreshed.error) || 'OpenCode probe failed'
+    } catch (error) {
+      probeError = error instanceof Error ? error.message : String(error)
+    }
+  }
+  let models = await selectableModels()
+  if (models.length === 0 && !probed && typeof manager.testAgent === 'function') {
+    // A fresh installation advertises only the synthetic "default" route
+    // until ACP has been probed or opened once. The new-session toggle is the
+    // first OpenCode interaction for many users, so discover lazily here
+    // instead of dead-locking on an empty catalog.
+    try {
+      const result = await manager.testAgent('opencode')
+      if (result && result.test && result.test.ok === false) probeError = text(result.test.error) || 'OpenCode probe failed'
+    } catch (error) {
+      probeError = error instanceof Error ? error.message : String(error)
+    }
+    models = await selectableModels()
+  }
+  if (models.length === 0) {
+    throw new Error(probeError ? `OpenCode model discovery failed: ${probeError}` : 'OpenCode model catalog is empty')
+  }
   let preferred = ''
   try {
     const listed = await manager.listAgents()

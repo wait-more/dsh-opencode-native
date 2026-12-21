@@ -892,6 +892,7 @@ export function createAcpChatProvider({
   const opening = new Map();
   const providerAgents = new Map();
   const modelCache = new Map();
+  const modelCacheAt = new Map();
   let registration = null;
   let sessionListener = null;
   let disposed = false;
@@ -923,8 +924,10 @@ export function createAcpChatProvider({
     if (tested.length > 0) {
       const list = withDefaultModel(tested, agent);
       modelCache.set(provider, list);
+      modelCacheAt.set(provider, Number.isFinite(agent.lastTest?.at) ? agent.lastTest.at : 0);
       return list;
     }
+    modelCacheAt.delete(provider);
     return withDefaultModel([], agent);
   }
 
@@ -935,7 +938,10 @@ export function createAcpChatProvider({
     const normalized = (Array.isArray(models) ? models : [])
       .map((entry) => ({ id: text(entry.id) || text(entry.value), name: text(entry.name) }))
       .filter((entry) => entry.id.length > 0);
-    if (normalized.length > 0) modelCache.set(provider, withDefaultModel(normalized, agent));
+    if (normalized.length > 0) {
+      modelCache.set(provider, withDefaultModel(normalized, agent));
+      modelCacheAt.set(provider, Date.now());
+    }
     try {
       onModels?.(agentId, normalized, Array.isArray(configOptions) ? configOptions : null);
     } catch (error) {
@@ -1422,11 +1428,17 @@ export function createAcpChatProvider({
       const tested = Array.isArray(agent.lastTest?.models) && agent.lastTest.ok ? agent.lastTest.models : [];
       if (tested.length > 0) {
         const normalized = tested.map((entry) => ({ id: text(entry.value) || text(entry.id), name: text(entry.name) }));
-        if (!modelCache.has(provider)) modelCache.set(provider, withDefaultModel(normalized, agent));
+        if (!modelCache.has(provider)) {
+          modelCache.set(provider, withDefaultModel(normalized, agent));
+          modelCacheAt.set(provider, Number.isFinite(agent.lastTest?.at) ? agent.lastTest.at : 0);
+        }
       }
     }
     for (const provider of [...modelCache.keys()]) {
-      if (!providerAgents.has(provider)) modelCache.delete(provider);
+      if (!providerAgents.has(provider)) {
+        modelCache.delete(provider);
+        modelCacheAt.delete(provider);
+      }
     }
     for (const [sessionId, connection] of [...connections]) {
       if (!providerAgents.has(connection.provider)) void detach(sessionId, 'agent disabled');
@@ -1470,6 +1482,7 @@ export function createAcpChatProvider({
           tested.map((entry) => ({ id: text(entry.value) || text(entry.id), name: text(entry.name) })),
           agent,
         ));
+        modelCacheAt.set(provider, Number.isFinite(agent.lastTest?.at) ? agent.lastTest.at : Date.now());
       }
     }
     try {
@@ -1514,6 +1527,16 @@ export function createAcpChatProvider({
   return {
     sync,
     notifyModels,
+    modelsInfo(provider) {
+      const agentId = providerAgents.get(provider);
+      if (agentId === undefined) return null;
+      return {
+        provider,
+        agentId,
+        cachedAt: modelCacheAt.get(provider) ?? 0,
+        hasModels: (modelCache.get(provider)?.length ?? 0) > 1,
+      };
+    },
     stream,
     dispose,
     providerFor,

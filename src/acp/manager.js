@@ -36,6 +36,8 @@ import {
 
 const REGISTRY_TTL_MS = 24 * 60 * 60 * 1000;
 const DETECTION_TTL_MS = 10 * 1000;
+const MODEL_CATALOG_TTL_MS = 5 * 60 * 1000;
+const MODEL_REFRESH_RETRY_MS = 30 * 1000;
 
 function text(value) {
   return typeof value === 'string' ? value : '';
@@ -88,6 +90,8 @@ export function createAcpManager(ctx) {
   const sessionOptions = new Map();
   let sessionRecords = new Map();
   let sessionOptionsListener = null;
+  const modelRefreshTasks = new Map();
+  const modelRefreshAttempts = new Map();
 
   const chat = createAcpChatProvider({
     ctx,
@@ -909,6 +913,43 @@ export function createAcpManager(ctx) {
     return { agentId, test: lastTest };
   }
 
+  async function refreshAgentModels(agentId) {
+    const running = modelRefreshTasks.get(agentId);
+    if (running !== undefined) return running;
+    const task = (async () => {
+      modelRefreshAttempts.set(agentId, Date.now());
+      try {
+        const result = await testAgent(agentId);
+        if (result?.test?.ok === true) return { ok: true, error: null };
+        return { ok: false, error: text(result?.test?.error) || 'ACP probe failed' };
+      } catch (error) {
+        return { ok: false, error: toError(error).message };
+      }
+    })().finally(() => { modelRefreshTasks.delete(agentId); });
+    modelRefreshTasks.set(agentId, task);
+    return task;
+  }
+
+  /** Force one probe and model-cache refresh for an ACP provider. */
+  async function refreshModels(provider) {
+    const info = typeof chat.modelsInfo === 'function' ? chat.modelsInfo(provider) : null;
+    if (!info?.agentId) return { ok: false, error: 'agent does not exist' };
+    return refreshAgentModels(info.agentId);
+  }
+
+  async function listModels(provider) {
+    const info = typeof chat.modelsInfo === 'function' ? chat.modelsInfo(provider) : null;
+    if (info?.agentId) {
+      const lastAttempt = modelRefreshAttempts.get(info.agentId) ?? 0;
+      const stale = !info.hasModels || info.cachedAt <= 0 || Date.now() - info.cachedAt >= MODEL_CATALOG_TTL_MS;
+      if (stale && Date.now() - lastAttempt >= MODEL_REFRESH_RETRY_MS) {
+        const result = await refreshAgentModels(info.agentId);
+        if (!result.ok) logger.warn?.(`[acp-agents] could not refresh models for "${info.agentId}": ${result.error}`);
+      }
+    }
+    return chat.listModels(provider);
+  }
+
   async function testAll() {
     const results = [];
     for (const agent of config.agents) {
@@ -1004,7 +1045,8 @@ export function createAcpManager(ctx) {
     detectNow,
     refreshRegistry,
     listAgents,
-    listModels: (provider) => chat.listModels(provider),
+    listModels,
+    refreshModels,
     dispatch,
     sessionState,
     applySession,

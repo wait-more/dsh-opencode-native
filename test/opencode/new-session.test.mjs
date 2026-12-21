@@ -118,6 +118,117 @@ test('toggle captures/restores the DSH model without changing the global default
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
+test('new-session toggle probes an empty OpenCode catalog before choosing a model', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-new-probe-'))
+  const env = { ...process.env, DSH_HOME: dir }
+  try {
+    const agent = fakeAgent([])
+    let discovered = false
+    const probes = []
+    const manager = {
+      async listModels(provider) {
+        assert.equal(provider, 'acp-opencode')
+        return discovered
+          ? [{ id: 'default', name: 'Default model' }, { id: 'opencode/model-a' }, { id: 'opencode/model-b' }]
+          : [{ id: 'default', name: 'Default model' }]
+      },
+      async testAgent(id) {
+        probes.push(id)
+        discovered = true
+        return { agentId: id, test: { ok: true, models: [{ value: 'opencode/model-a' }, { value: 'opencode/model-b' }] } }
+      },
+      async listAgents() { return { agents: [] } },
+    }
+    const ctx = { get(name) { return name === 'agents' ? { get: (id) => id === DSH_ID ? agent : undefined } : null } }
+    const on = await setNewSessionIntent({ ctx, manager, sessionId: DSH_ID, enabled: true, env })
+    assert.deepEqual(probes, ['opencode'])
+    assert.equal(on.enabled, true)
+    assert.deepEqual(on.selection, { provider: 'acp-opencode', model: 'opencode/model-a' })
+    assert.deepEqual(agent.selected, [{ provider: 'acp-opencode', model: 'opencode/model-a' }])
+    assert.equal((await readNewSessionState(env)).sessions[DSH_ID].model, 'opencode/model-a')
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('new-session toggle reports probe failure without changing model or intent state', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-new-probe-fail-'))
+  const env = { ...process.env, DSH_HOME: dir }
+  try {
+    const agent = fakeAgent([])
+    const manager = {
+      async listModels() { return [{ id: 'default', name: 'Default model' }] },
+      async testAgent(id) { return { agentId: id, test: { ok: false, error: 'opencode exited with code 1' } } },
+    }
+    const ctx = { get(name) { return name === 'agents' ? { get: (id) => id === DSH_ID ? agent : undefined } : null } }
+    await assert.rejects(
+      () => setNewSessionIntent({ ctx, manager, sessionId: DSH_ID, enabled: true, env }),
+      /OpenCode model discovery failed: opencode exited with code 1/,
+    )
+    assert.deepEqual(agent.selected, [])
+    assert.equal((await readNewSessionState(env)).sessions[DSH_ID], undefined)
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('new-session toggle uses an already discovered catalog without running a probe', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-new-no-probe-'))
+  const env = { ...process.env, DSH_HOME: dir }
+  try {
+    const agent = fakeAgent([])
+    let probes = 0
+    const manager = {
+      async listModels() { return [{ id: 'default' }, { id: 'opencode/model-a' }] },
+      async testAgent() { probes += 1; throw new Error('must not probe') },
+      async listAgents() { return { agents: [] } },
+    }
+    const ctx = { get(name) { return name === 'agents' ? { get: (id) => id === DSH_ID ? agent : undefined } : null } }
+    const on = await setNewSessionIntent({ ctx, manager, sessionId: DSH_ID, enabled: true, env })
+    assert.equal(probes, 0)
+    assert.equal(on.selection.model, 'opencode/model-a')
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('new-session toggle forces refreshModels even when a cached catalog exists and uses newly discovered models', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-new-force-refresh-'))
+  const env = { ...process.env, DSH_HOME: dir }
+  try {
+    const agent = fakeAgent([])
+    let refreshed = false
+    let refreshCalls = 0
+    const manager = {
+      async refreshModels(provider) {
+        assert.equal(provider, 'acp-opencode')
+        refreshCalls += 1
+        refreshed = true
+        return { ok: true, error: null }
+      },
+      async listModels() {
+        return refreshed ? [{ id: 'default' }, { id: 'opencode/new-model' }] : [{ id: 'default' }, { id: 'opencode/old-model' }]
+      },
+      async listAgents() { return { agents: [] } },
+      async testAgent() { throw new Error('force refresh must use refreshModels') },
+    }
+    const ctx = { get(name) { return name === 'agents' ? { get: (id) => id === DSH_ID ? agent : undefined } : null } }
+    const on = await setNewSessionIntent({ ctx, manager, sessionId: DSH_ID, enabled: true, env })
+    assert.equal(refreshCalls, 1)
+    assert.equal(on.selection.model, 'opencode/new-model')
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('new-session toggle keeps a usable cached catalog when forced refresh fails', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-new-refresh-fallback-'))
+  const env = { ...process.env, DSH_HOME: dir }
+  try {
+    const agent = fakeAgent([])
+    const manager = {
+      async refreshModels() { return { ok: false, error: 'probe timed out' } },
+      async listModels() { return [{ id: 'default' }, { id: 'opencode/cached-model' }] },
+      async listAgents() { return { agents: [] } },
+    }
+    const ctx = { get(name) { return name === 'agents' ? { get: (id) => id === DSH_ID ? agent : undefined } : null } }
+    const on = await setNewSessionIntent({ ctx, manager, sessionId: DSH_ID, enabled: true, env })
+    assert.equal(on.selection.model, 'opencode/cached-model')
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
 test('first prompt uses server-generated id, recovers a lost create response by metadata, and blocks auto-import while claimed', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'oc-new-bind-'))
   const env = { ...process.env, DSH_HOME: dir }
