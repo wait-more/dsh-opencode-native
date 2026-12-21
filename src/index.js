@@ -34,6 +34,8 @@ import { setNewSessionIntent } from './opencode/new-session.js';
 import { cleanupAllNativeMirrors, hideAllNativeMirrors } from './opencode/deletion.js';
 import { classifyBundleUnload, waitForBundleRemoval } from './opencode/unload.js';
 import { discoverLazyOpenCodeSessions, createImportQueue } from './opencode/lazy-import.js';
+import { withSessionMapLock } from './opencode/map-lock.js';
+import { resolveImportConcurrency } from './opencode/concurrency.js';
 
 const PREFIX = '/acp-agents';
 const BODY_LIMIT = 1024 * 1024;
@@ -255,10 +257,14 @@ export function apply(ctx) {
     if (unloading) return null;
     const discovered = await discoverLazyOpenCodeSessions({ ctx, client, env: process.env, logger: ctx.logger ?? console });
     if (unloading) return null;
+    const rootConcurrency = resolveImportConcurrency(process.env, { role: 'root' });
+    const subagentConcurrency = resolveImportConcurrency(process.env, { role: 'subagent' });
+    (ctx.logger ?? console).info?.(`[opencode-native] import concurrency root=${rootConcurrency} subagents=${subagentConcurrency}`);
     importQueue = createImportQueue({
       initial: [...discovered.restore, ...discovered.pending],
       logger: ctx.logger ?? console,
       isActive: async (id) => (await loadSessionMap(undefined, process.env)).get(id)?.status === 'active',
+      concurrency: rootConcurrency,
       importOne: (id, { signal }) => bootstrapOpenCodeNative(ctx, {
         client,
         agent: discovered.agent,
@@ -271,7 +277,12 @@ export function apply(ctx) {
       }),
     });
     importQueue.start();
-    mirrorWorker = createMirrorWorker({ ctx, client, intervalMs: 1500 });
+    mirrorWorker = createMirrorWorker({
+      ctx,
+      client,
+      intervalMs: 1500,
+      childImportConcurrency: subagentConcurrency,
+    });
     mirrorWorker.start();
   })().catch((error) => {
     if (unloading) return null;
@@ -291,7 +302,7 @@ export function apply(ctx) {
       }
       try {
         const map = await loadSessionMap(undefined, process.env);
-        const entries = [...map.values()].filter((entry) => entry && typeof entry.openCodeSessionId === 'string');
+        const entries = [...map.values()].filter((entry) => entry && entry.kind !== 'subagent' && typeof entry.openCodeSessionId === 'string');
         const sessionIds = entries
           .filter((entry) => entry.status === 'active' && !entry.mirrorHidden)
           .map((entry) => entry.dshSessionId)
@@ -579,21 +590,23 @@ export function apply(ctx) {
       // bootstrap may have assigned and started the worker just before the
       // unloading flag became visible; stop it once more after init settles.
       try { mirrorWorker?.stop(); } catch { /* ignore */ }
+      try { await importQueue?.drain?.(); } catch { /* ignore cancelled imports */ }
+      try { await mirrorWorker?.drain?.(); } catch { /* ignore cancelled child imports */ }
       const packageName = 'dsh-opencode-native';
       try {
         const kind = await classifyBundleUnload(pluginManager, packageName);
         if (kind === 'uninstall' || kind === 'unknown') {
-          await cleanupAllNativeMirrors({ ctx: cleanupCtx, env, logger });
+          await withSessionMapLock(() => cleanupAllNativeMirrors({ ctx: cleanupCtx, env, logger }));
         } else {
           // Temporary disable: archive/hide mirrors without deleting native
           // logs, mappings, ACP records or OpenCode source sessions.
-          await hideAllNativeMirrors({ ctx: cleanupCtx, env, logger });
+          await withSessionMapLock(() => hideAllNativeMirrors({ ctx: cleanupCtx, env, logger }));
           if (kind === 'maybe-uninstall' && pluginManager) {
             // removeBundle disposes the plugin before pnpm removes the package.
             // Confirm the package really disappears before clearing hidden data.
             void (async () => {
               if (await waitForBundleRemoval(pluginManager, packageName)) {
-                await cleanupAllNativeMirrors({ ctx: cleanupCtx, env, logger });
+                await withSessionMapLock(() => cleanupAllNativeMirrors({ ctx: cleanupCtx, env, logger }));
               }
             })().catch((error) => {
               logger.warn?.(`[opencode-native] deferred uninstall cleanup failed: ${error instanceof Error ? error.message : String(error)}`);

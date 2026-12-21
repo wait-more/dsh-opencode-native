@@ -37,6 +37,11 @@ export function normalizeMapping(value) {
   const dshSessionId = text(value.dshSessionId) || dshSessionIdFor(openCodeSessionId)
   const acpSessionId = text(value.acpSessionId) || openCodeSessionId
   const agentId = text(value.agentId)
+  const kind = value.kind === 'subagent' ? 'subagent' : ''
+  const parentOpenCodeSessionId = text(value.parentOpenCodeSessionId)
+  const parentDshSessionId = text(value.parentDshSessionId)
+  const agentName = text(value.agent)
+  const catalogPending = value.catalogPending === true
   const cwd = text(value.cwd)
   const title = typeof value.title === 'string' ? value.title : ''
   const updatedAt = Number.isFinite(Number(value.updatedAt)) ? Number(value.updatedAt) : 0
@@ -57,6 +62,11 @@ export function normalizeMapping(value) {
     dshSessionId,
     title,
     ...(agentId ? { agentId } : {}),
+    ...(kind ? { kind } : {}),
+    ...(parentOpenCodeSessionId ? { parentOpenCodeSessionId } : {}),
+    ...(parentDshSessionId ? { parentDshSessionId } : {}),
+    ...(agentName ? { agent: agentName } : {}),
+    ...(catalogPending ? { catalogPending: true } : {}),
     cwd,
     ...(createdAt === null ? {} : { createdAt }),
     updatedAt,

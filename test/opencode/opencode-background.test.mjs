@@ -60,3 +60,64 @@ test('non-zero background exit is visible and normal synthetic metadata remains 
   assert.equal(texts.filter((text) => /exit 7/.test(text)).length, 1)
   assert.equal(texts.filter((text) => /ordinary metadata/.test(text)).length, 0)
 })
+
+const subagentId = 'ses_d6be74417ffeYuJiUQGFm6pkTM'
+const secondSubagentId = 'ses_d6be74427ffe2KY1Zjlrb9xXwg'
+const runningSubagent = {
+  id: 'subagent-step', type: 'assistant', finish: 'tool-calls', content: [{
+    type: 'tool', id: 'call_sub', name: 'subagent', state: {
+      status: 'completed', input: { agent: 'general', description: 'E33 分镜脚本撰写', prompt: '写 E33 的分镜表与脚本' },
+      metadata: { sessionID: subagentId, status: 'running', truncated: false },
+      content: [{ type: 'text', text: '<subagent id="' + subagentId + '" />' }],
+      time: { created: 1, ran: 2, completed: 3 },
+    },
+  }],
+}
+const secondRunningSubagent = {
+  ...runningSubagent, id: 'subagent-step-2', content: [{
+    ...runningSubagent.content[0], id: 'call_sub_2', state: {
+      ...runningSubagent.content[0].state, input: { agent: 'general', description: 'E31 分镜脚本撰写', prompt: '写 E31 的分镜表与脚本' },
+      metadata: { sessionID: secondSubagentId, status: 'running', truncated: false },
+    },
+  }],
+}
+const subagentSynthetic = {
+  id: 'sub-bg-result', type: 'synthetic', time: { created: 300 }, description: 'E33 分镜脚本撰写',
+  metadata: { source: 'subagent', childID: subagentId, agent: 'General', state: 'completed' },
+  text: `<background-result kind="subagent" sessionID="${subagentId}" state="completed" description="E33 分镜脚本撰写">\n完成。\n</background-result>`,
+}
+
+test('recognizes running background subagents and does not misreport their completion as a shell job', () => {
+  const jobs = runningBackgroundJobsFromMessage(runningSubagent)
+  assert.deepEqual(jobs, [{ id: subagentId, kind: 'subagent', agent: 'general', description: 'E33 分镜脚本撰写' }])
+  const runningHint = backgroundRunningHint(jobs)
+  assert.match(runningHint, /后台子 agent 运行中/)
+  assert.match(runningHint, /E33 分镜脚本撰写/)
+  assert.ok(runningHint.includes(subagentId))
+  assert.doesNotMatch(runningHint, /后台任务运行中/)
+
+  const completion = backgroundCompletionHint(subagentSynthetic)
+  assert.match(completion, /后台子 agent 完成/)
+  assert.match(completion, /General/)
+  assert.match(completion, /E33 分镜脚本撰写/)
+  assert.ok(completion.includes(subagentId))
+  assert.doesNotMatch(completion, /后台任务完成/)
+  assert.equal(backgroundJobIdOf(subagentSynthetic), subagentId)
+  assert.equal(backgroundCompletionHint({ ...subagentSynthetic, metadata: { ...subagentSynthetic.metadata, state: 'error' } }).includes('状态更新'), true)
+})
+
+test('multiple background subagents are shown while running and completion wakes only the finished child', () => {
+  const jobs = [...runningBackgroundJobsFromMessage(runningSubagent), ...runningBackgroundJobsFromMessage(secondRunningSubagent)]
+  const hint = backgroundRunningHint(jobs)
+  assert.match(hint, /E33 分镜脚本撰写/)
+  assert.match(hint, /E31 分镜脚本撰写/)
+  assert.ok(hint.includes(subagentId) && hint.includes(secondSubagentId))
+  const events = translateOpenCodeMessages([
+    { type: 'user', text: '同时写两集' }, runningSubagent, secondRunningSubagent, finalBeforeJob, { type: 'idle', outcome: 'succeeded' },
+    subagentSynthetic, finalAfterJob, { type: 'idle', outcome: 'succeeded' },
+  ])
+  const assistantTexts = events.filter(([type]) => type === 'assistant/message').map(([, data]) => data.message.content.map((block) => block.text || '').join(''))
+  assert.ok(assistantTexts.some((text) => /后台子 agent 运行中/.test(text) && text.includes('E33 分镜脚本撰写') && text.includes('E31 分镜脚本撰写')))
+  assert.ok(assistantTexts.some((text) => /后台子 agent 完成/.test(text) && text.includes(subagentId)))
+  assert.ok(!assistantTexts.some((text) => /🔔 后台任务完成/.test(text)))
+})

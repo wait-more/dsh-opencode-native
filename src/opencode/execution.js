@@ -177,10 +177,10 @@ export async function runOpenCodeOriginalTurn({ ocSessionId, promptText, model, 
           const reason = idle.error?.message || assistant?.error?.message || 'OpenCode turn failed'
           throw new Error(reason)
         }
-        const running = [...pendingBackground.keys()].filter((id) => !announcedBackground.has(id))
-        if (running.length > 0) {
-          for (const id of running) announcedBackground.add(id)
-          emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `\n\n${backgroundRunningHint(running)}` } })
+        const runningJobs = [...pendingBackground.values()].filter((job) => !announcedBackground.has(job.id))
+        if (runningJobs.length > 0) {
+          for (const job of runningJobs) announcedBackground.add(job.id)
+          emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `\n\n${backgroundRunningHint(runningJobs)}` } })
         }
         return { outcome: { stopReason: 'end_turn' }, note: null, lastMessageId: typeof idle.id === 'string' ? idle.id : null }
       }

@@ -143,9 +143,9 @@ export function translateOpenCodeMessages(messages, {
       continue
     }
     if (message.type === 'idle') {
-      const unannounced = [...pendingBackground.keys()].filter((jobId) => !backgroundHinted.has(jobId))
+      const unannounced = [...pendingBackground.values()].filter((job) => !backgroundHinted.has(job.id))
       if (unannounced.length > 0) {
-        for (const jobId of unannounced) backgroundHinted.add(jobId)
+        for (const job of unannounced) backgroundHinted.add(job.id)
         appendHintStep(backgroundRunningHint(unannounced))
       }
       continue
@@ -233,19 +233,26 @@ export async function materializeNativeSession(ctx, {
   provider = 'acp-opencode',
   model,
   titleService,
+  headerMeta = null,
+  descriptor = null,
 }) {
   if (!ctx || !dshSessionId) throw new Error('materializeNativeSession requires ctx and dshSessionId')
   const events = translateOpenCodeMessages(messages, { provider })
   if (events.length === 0) throw new Error('OpenCode session has no translatable messages')
   let detach = null
   try {
-    const data = await ctx.sessionData.create(dshSessionId, { ...(cwd ? { cwd } : {}), createdAt })
+    const data = await ctx.sessionData.create(dshSessionId, {
+      ...(cwd ? { cwd } : {}),
+      createdAt,
+      ...(headerMeta && typeof headerMeta === 'object' ? headerMeta : {}),
+    })
     const session = ctx.sessions.prepare(data, { mode: 'create' })
     await data.flush()
     detach = ctx.sessions.enter(session)
     ctx.sessions.announce(session)
     // Let the persistence listener attach its live writer before events flow.
     await new Promise((resolve) => setTimeout(resolve, 300))
+    if (descriptor && typeof descriptor === 'object') session.append('subagent/descriptor', descriptor)
     for (const [type, payload, opts] of events) {
       if (opts === undefined) session.append(type, payload)
       else session.append(type, payload, opts)

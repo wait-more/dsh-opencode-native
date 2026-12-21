@@ -2,9 +2,8 @@
 
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, mkdirSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { loadSessionMap, saveSessionMap } from './session-map.js'
+import { dataDir, loadSessionMap, saveSessionMap } from './session-map.js'
 import { advanceCursor, canMirrorExternally, newMessagesAfterCursor } from './mirror.js'
 import { translateOpenCodeMessages } from './native-materialize.js'
 import { subscribeAcpTurns } from '../mirror-events.js'
@@ -13,6 +12,8 @@ import { streamOpenCodeEvents } from './events.js'
 import { confirmOpenCodeDeleted, deleteNativeSession } from './deletion.js'
 import { bootstrapOpenCodeNative } from './bootstrap.js'
 import { isClaimedNewSession } from './new-session.js'
+import { appendSubagentCatalogEntries, importOpenCodeSubagent } from './subagents.js'
+import { withSessionMapLock } from './map-lock.js'
 
 const TURN_TYPES = new Set(['turn/start', 'turn/end', 'step/start', 'step/end', 'system/message', 'assistant/message', 'tool/call', 'tool/result'])
 
@@ -246,8 +247,13 @@ export function createMirrorWorker({
   closeOpenTurn = closeExternalOpenTurn,
   deleteNative = deleteNativeSession,
   eventSource = streamOpenCodeEvents,
-  importSession = (context, openCodeSessionId, options) => bootstrapOpenCodeNative(context, { ...options, only: [openCodeSessionId], limit: 1 }),
+  importSession = (context, openCodeSessionId, options) => bootstrapOpenCodeNative(context, { ...options, only: [openCodeSessionId], limit: 1, mapLockHeld: true }),
+  importSubagent = (options) => importOpenCodeSubagent({ ctx, client, env, logger, ...options }),
+  appendSubagentCatalogs = appendSubagentCatalogEntries,
   reconcileIntervalMs = 60000,
+  childDiscoveryIntervalMs = 10000,
+  childImportConcurrency = 1,
+  childPollEveryTicks = 4,
   eventRetryMs = 3000,
   pendingImportRetryMs = 2000,
 }) {
@@ -257,8 +263,13 @@ export function createMirrorWorker({
   let eventAbort = null
   let reconcileRequested = true
   let lastReconcile = 0
+  let childDiscoveryRequested = true
+  let lastChildDiscovery = 0
+  let pollRound = 0
   const pendingDeletions = new Set()
   const pendingImports = new Map()
+  const pendingChildImports = new Map()
+  const activeChildImports = new Map()
   const liveSessions = new Map()
   const acpActive = new Set()
   const skipDshTurn = new Map()
@@ -274,6 +285,14 @@ export function createMirrorWorker({
 
   async function removeMirroredSession(map, ocId, mapping) {
     const dshId = mapping.dshSessionId
+    // A removed OpenCode root owns its subagent children in DSH as well.
+    if (mapping.kind !== 'subagent') {
+      for (const [childOcId, childMapping] of [...map]) {
+        if (!childMapping || childMapping.kind !== 'subagent') continue
+        if (childMapping.parentOpenCodeSessionId !== ocId && childMapping.parentDshSessionId !== dshId) continue
+        await removeMirroredSession(map, childOcId, childMapping)
+      }
+    }
     // Drop our own live mirror handle first; deleteNativeSession then safely
     // cancels/evicts an idle or running DSH Agent and detaches the Session.
     releaseLiveSession(dshId, liveSessions)
@@ -281,6 +300,7 @@ export function createMirrorWorker({
     skipDshTurn.delete(dshId)
     pendingDeletions.delete(ocId)
     pendingImports.delete(ocId)
+    pendingChildImports.delete(ocId)
     await deleteNative(ctx, mapping, { env, logger })
     map.delete(ocId)
     logger.info?.(`[opencode-native] OpenCode session deleted; removed DSH mirror ${ocId} -> ${dshId}`)
@@ -295,7 +315,10 @@ export function createMirrorWorker({
         for await (const event of eventSource({ signal: ac.signal, env })) {
           if (!event || !event.sessionID) continue
           if (event.type === 'session.deleted') pendingDeletions.add(event.sessionID)
-          else if (event.type === 'session.created' && !event.parentID) pendingImports.set(event.sessionID, 0)
+          else if (event.type === 'session.created') {
+            if (!event.parentID) pendingImports.set(event.sessionID, 0)
+            else childDiscoveryRequested = true
+          }
         }
       } catch (error) {
         if (!disposed && !ac.signal.aborted) logger.warn?.(`[opencode-native] event stream disconnected: ${error instanceof Error ? error.message : String(error)}`)
@@ -306,12 +329,164 @@ export function createMirrorWorker({
     }
   }
 
+  async function discoverChildSessions(map) {
+    if (typeof client.listSessions !== 'function') { childDiscoveryRequested = false; return }
+    try {
+      const all = await client.listSessions()
+      for (const child of all || []) {
+        if (!child || typeof child.id !== 'string' || !child.parentID) continue
+        const parent = map.get(child.parentID)
+        if (!parent || parent.status !== 'active' || parent.mirrorHidden || !parent.dshSessionId) continue
+        const existing = map.get(child.id)
+        if (existing && existing.status === 'active') continue
+        const previous = pendingChildImports.get(child.id)
+        pendingChildImports.set(child.id, {
+          ...(previous || {}),
+          due: previous?.due ?? Date.now(),
+          parentOpenCodeSessionId: child.parentID,
+          session: child,
+          priority: previous?.priority === true,
+          hint: previous?.hint || null,
+        })
+      }
+    } catch (error) {
+      logger.warn?.(`[opencode-native] subagent discovery deferred: ${error instanceof Error ? error.message : String(error)}`)
+    } finally {
+      childDiscoveryRequested = false
+      lastChildDiscovery = Date.now()
+    }
+  }
+
+  function queueBackgroundChild(job, parentOpenCodeSessionId) {
+    if (!job || job.kind !== 'subagent' || typeof job.id !== 'string' || !job.id) return
+    const previous = pendingChildImports.get(job.id)
+    pendingChildImports.set(job.id, {
+      ...(previous || {}),
+      due: Date.now(),
+      parentOpenCodeSessionId,
+      hint: job,
+      priority: true,
+    })
+  }
+
+  async function flushPendingSubagentCatalogs(map) {
+    const groups = new Map()
+    for (const [childOcId, mapping] of map) {
+      if (!mapping || mapping.kind !== 'subagent' || mapping.catalogPending !== true) continue
+      if (!mapping.parentDshSessionId || !mapping.dshSessionId) continue
+      // Only a parent already open in DSH may receive catalog events here.
+      // Cold-opening it would announce and detach (remove) the parent row.
+      if (!ctx?.sessions?.get?.(mapping.parentDshSessionId)) continue
+      let group = groups.get(mapping.parentDshSessionId)
+      if (!group) { group = []; groups.set(mapping.parentDshSessionId, group) }
+      group.push({
+        mapping,
+        entry: { childDshSessionId: mapping.dshSessionId, childCreatedAt: mapping.createdAt, label: mapping.title },
+      })
+    }
+    let changed = 0
+    for (const [parentDshSessionId, group] of groups) {
+      try {
+        const result = await appendSubagentCatalogs(ctx, parentDshSessionId, group.map((item) => item.entry), { logger })
+        if (result === 'deferred') continue
+        for (const item of group) {
+          if (!item.mapping.catalogPending) continue
+          delete item.mapping.catalogPending
+          changed += 1
+        }
+      } catch (error) {
+        logger.warn?.(`[opencode-native] pending subagent catalog ${parentDshSessionId}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    return changed
+  }
+
+  function kickChildImports(map) {
+    if (disposed || typeof importSubagent !== 'function') return
+    const limit = Math.max(1, Math.min(16, Math.trunc(Number(childImportConcurrency)) || 1))
+    if (activeChildImports.size >= limit) return
+    // Child fetches/materialization may run in parallel, but never compete
+    // with the initial root hydration pass for disk/CPU.
+    if ([...map.values()].some((mapping) => mapping && mapping.kind !== 'subagent' && mapping.status === 'hydrating')) return
+    const now = Date.now()
+    const candidates = [...pendingChildImports.entries()]
+      .filter(([childId, item]) => item && (item.due || 0) <= now && !map.get(childId) && !pendingDeletions.has(childId) && !activeChildImports.has(childId))
+      .sort((a, b) => Number(b[1].priority === true) - Number(a[1].priority === true) || (a[1].due || 0) - (b[1].due || 0))
+    for (const [childId, item] of candidates) {
+      if (activeChildImports.size >= limit) break
+      const parentId = item.parentOpenCodeSessionId
+      const parent = map.get(parentId)
+      if (!parent || parent.status !== 'active' || parent.mirrorHidden) {
+        if (parent && !parent.mirrorHidden) item.due = Date.now() + pendingImportRetryMs
+        else pendingChildImports.delete(childId)
+        continue
+      }
+      pendingChildImports.delete(childId)
+      const controller = new AbortController()
+      const task = (async () => {
+        let childMapping = null
+        let cleanup = false
+        try {
+          let childSession = item.session || null
+          if (!childSession && typeof client.getSession === 'function') childSession = await client.getSession(childId, controller.signal)
+          if (!childSession) return
+          if (disposed || controller.signal.aborted) return
+          childMapping = await importSubagent({
+            childSession,
+            parentMapping: parent,
+            hint: item.hint || null,
+            env,
+            logger,
+            signal: controller.signal,
+          })
+          if (disposed || controller.signal.aborted) {
+            cleanup = true
+            return
+          }
+          await withSessionMapLock(async () => {
+            if (disposed) { cleanup = true; return }
+            const fresh = await loadSessionMap(mapFile, env)
+            const freshParent = fresh.get(parentId)
+            if (!freshParent || freshParent.status !== 'active' || freshParent.mirrorHidden) {
+              cleanup = true
+              return
+            }
+            fresh.set(childId, childMapping)
+            await saveSessionMap(fresh, mapFile, env)
+          })
+          if (cleanup) return
+          logger.info?.(`[opencode-native] imported OpenCode subagent ${childId} -> ${childMapping.dshSessionId} (parent ${parent.openCodeSessionId})`)
+        } catch (error) {
+          if (disposed || controller.signal.aborted || error?.name === 'AbortError') return
+          if (error && error.status === 404) return
+          const previous = pendingChildImports.get(childId) || item
+          pendingChildImports.set(childId, {
+            ...previous,
+            due: Date.now() + (error && error.code === 'opencode-native/subagent-empty' ? pendingImportRetryMs : 5000),
+          })
+          logger.warn?.(`[opencode-native] subagent import ${childId} deferred: ${error instanceof Error ? error.message : String(error)}`)
+        } finally {
+          if (cleanup && childMapping) {
+            try { await deleteNative(ctx, childMapping, { env, logger }) } catch { /* best effort for cancelled import */ }
+          }
+          activeChildImports.delete(childId)
+        }
+      })()
+      activeChildImports.set(childId, { task, controller })
+    }
+  }
+
   async function tick() {
     if (running || disposed) return
     running = true
     try {
+      await withSessionMapLock(async () => {
       let map = await loadSessionMap(mapFile, env)
       let dirty = false
+      pollRound += 1
+      if (typeof client.listSessions === 'function' && (childDiscoveryRequested || Date.now() - lastChildDiscovery >= childDiscoveryIntervalMs)) {
+        await discoverChildSessions(map)
+      }
       if (typeof client.getSession === 'function' && (reconcileRequested || Date.now() - lastReconcile >= reconcileIntervalMs)) {
         reconcileRequested = false
         lastReconcile = Date.now()
@@ -388,6 +563,11 @@ export function createMirrorWorker({
       for (const [ocId, mapping] of map) {
         if (disposed) break
         if (!mapping || mapping.status !== 'active' || mapping.mirrorHidden) continue
+        if (mapping.kind === 'subagent' && pollRound % Math.max(1, childPollEveryTicks) !== 0) {
+          const parent = map.get(mapping.parentOpenCodeSessionId)
+          const runningBackground = Array.isArray(parent?.mirrorBackgroundJobs) && parent.mirrorBackgroundJobs.includes(ocId)
+          if (!runningBackground) continue
+        }
         const dshId = mapping.dshSessionId
         try {
           // DSH-originated ACP turn: DSH already wrote its own transcript.
@@ -395,6 +575,9 @@ export function createMirrorWorker({
           if (skipDshTurn.has(dshId)) {
             const expectedCursorId = skipDshTurn.get(dshId)
             const recent = await client.getRecentMessages(ocId, { limit: 20 })
+            for (const message of recent || []) {
+              for (const job of runningBackgroundJobsFromMessage(message)) queueBackgroundChild(job, ocId)
+            }
             // Prefer the exact idle observed by the original-server transport.
             // newer messages may already be OpenCode's background-task wake-up
             // and must remain eligible for normal external mirroring.
@@ -450,7 +633,10 @@ export function createMirrorWorker({
               if (message.type === 'assistant' && typeof message.id === 'string' && !seen.has(message.id)) {
                 const settled = Boolean(message.finish || (message.time && message.time.completed))
                 if (!settled) continue
-                for (const job of runningBackgroundJobsFromMessage(message)) backgroundJobs.add(job.id)
+                for (const job of runningBackgroundJobsFromMessage(message)) {
+                  backgroundJobs.add(job.id)
+                  queueBackgroundChild(job, ocId)
+                }
                 mapping.mirrorBackgroundJobs = [...backgroundJobs]
                 dirty = true
                 const isFinal = await appendStep(ctx, dshId, message, { turn: mapping.mirrorOpenTurn, step: openStep, stepOpen, provider: 'acp-opencode', liveSessions, pendingBackgroundIds: [...backgroundJobs] })
@@ -501,6 +687,9 @@ export function createMirrorWorker({
             continue
           }
           if (result.messages.length > 0) {
+            for (const message of result.messages) {
+              for (const job of runningBackgroundJobsFromMessage(message)) queueBackgroundChild(job, ocId)
+            }
             await append(ctx, dshId, result.messages, { provider: 'acp-opencode' })
             mapping.lastMirroredMessageId = result.cursor
             if (result.lastMirroredAt) mapping.lastMirroredAt = result.lastMirroredAt
@@ -537,18 +726,30 @@ export function createMirrorWorker({
           const detail = error instanceof Error ? `${error.message}\n${error.stack || ''}` : String(error)
           logger.warn?.(`[opencode-native] mirror ${ocId} failed: ${error instanceof Error ? error.message : String(error)}`)
           try {
-            const dir = join(homedir(), '.dsh', 'opencode-native')
+            const dir = dataDir(env)
             mkdirSync(dir, { recursive: true })
             appendFileSync(join(dir, 'mirror-errors.log'), `[${new Date().toISOString()}] ${ocId} ${dshId}\n${detail}\n\n`)
           } catch { /* diagnostics must not break the loop */ }
         }
       }
-      if (dirty && !disposed) await saveSessionMap(map, mapFile, env)
+      if (!disposed) {
+        const catalogued = await flushPendingSubagentCatalogs(map)
+        if (catalogued > 0) dirty = true
+      }
+      if (dirty && !disposed) {
+        await saveSessionMap(map, mapFile, env)
+        dirty = false
+      }
+      kickChildImports(map)
+      })
     } finally { running = false }
   }
 
   return {
     tick,
+    async drain() {
+      await Promise.allSettled([...activeChildImports.values()].map((entry) => entry.task))
+    },
     start() {
       if (timer !== null || disposed) return
       timer = setInterval(() => { void tick() }, intervalMs)
@@ -563,6 +764,9 @@ export function createMirrorWorker({
       unsubscribe()
       try { eventAbort?.abort() } catch { /* ignore */ }
       for (const id of [...liveSessions.keys()]) releaseLiveSession(id, liveSessions)
+      for (const entry of activeChildImports.values()) {
+        try { entry.controller.abort() } catch { /* ignore */ }
+      }
     },
   }
 }

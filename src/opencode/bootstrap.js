@@ -11,6 +11,8 @@ import { createOpenCodeClient, openCodeSessionSummary, readOpenCodeService } fro
 import { mergeDiscovered, loadSessionMap, saveSessionMap, acpRecordFor } from './session-map.js'
 import { openCodeDisplayTitle } from './label.js'
 import { materializeNativeSession } from './native-materialize.js'
+import { withSessionMapLock } from './map-lock.js'
+import { traceImport } from './trace.js'
 import { loadConfig, saveConfig, normalizeAgent, loadSessionRecords, saveSessionRecords, writeJsonFile, configPath, sessionStorePath } from '../acp/store.js'
 
 export const OPEN_CODE_AGENT_ID = 'opencode'
@@ -237,6 +239,28 @@ export async function bootstrapOpenCodeNative(ctx, options = {}) {
   const externalCancelled = typeof options.isCancelled === 'function' ? options.isCancelled : () => false
   const signal = options.signal
   const isCancelled = () => externalCancelled() || Boolean(signal && signal.aborted)
+  const touched = new Set()
+  async function persistProgress() {
+    if (touched.size === 0) return
+    const commit = async () => {
+      const latest = await loadSessionMap(options.mapFile, env)
+      for (const openCodeSessionId of touched) {
+        const current = map.get(openCodeSessionId)
+        if (current) latest.set(openCodeSessionId, current)
+      }
+      await saveSessionMap(latest, options.mapFile, env)
+      const latestRecords = await loadSessionRecords()
+      for (const openCodeSessionId of touched) {
+        const current = map.get(openCodeSessionId)
+        if (!current) continue
+        const record = acpRecords.get(current.dshSessionId)
+        if (record) latestRecords.set(current.dshSessionId, record)
+      }
+      await saveSessionRecords(latestRecords)
+    }
+    if (options.mapLockHeld === true) await commit()
+    else await withSessionMapLock(commit)
+  }
   const publisher = ctx && !options.noPublish
     ? createStartupPublisher(ctx, {
       logger,
@@ -256,6 +280,8 @@ export async function bootstrapOpenCodeNative(ctx, options = {}) {
     if (only && !only.has(summary.openCodeSessionId)) continue
     if (processed >= limit) { results.deferred += 1; continue }
     processed += 1
+    touched.add(summary.openCodeSessionId)
+    traceImport(env, 'root.begin', { id: summary.openCodeSessionId, title: summary.title })
     try {
       if (sessionsExist(mapping.dshSessionId)) {
         mapping.status = 'active'
@@ -283,7 +309,9 @@ export async function bootstrapOpenCodeNative(ctx, options = {}) {
         }
         results.reused += 1
       } else {
+        traceImport(env, 'root.fetch.start', { id: summary.openCodeSessionId })
         const newestFirst = typeof client.fetchAllMessages === 'function' ? await client.fetchAllMessages(summary.openCodeSessionId, signal ? { signal } : undefined) : []
+        traceImport(env, 'root.fetch.done', { id: summary.openCodeSessionId, count: Array.isArray(newestFirst) ? newestFirst.length : -1 })
         if (isCancelled()) break
         const chronological = newestFirst.slice().reverse()
         if (chronological.length === 0) {
@@ -291,11 +319,11 @@ export async function bootstrapOpenCodeNative(ctx, options = {}) {
           delete mapping.error
           results.deferred += 1
           if (!options.noPersistPerItem) {
-            await saveSessionMap(map, options.mapFile, env)
-            await saveSessionRecords(acpRecords)
+            await persistProgress()
           }
           continue
         }
+        traceImport(env, 'root.materialize.start', { id: summary.openCodeSessionId, dshId: mapping.dshSessionId })
         await materialize({
           dshSessionId: mapping.dshSessionId,
           messages: chronological,
@@ -305,6 +333,7 @@ export async function bootstrapOpenCodeNative(ctx, options = {}) {
           provider: OPEN_CODE_PROVIDER,
           model: summary.model ? { provider: OPEN_CODE_PROVIDER, model: `${summary.model.providerID || 'opencode'}/${summary.model.id}` } : undefined,
         })
+        traceImport(env, 'root.materialize.done', { id: summary.openCodeSessionId })
         if (isCancelled()) break
         materializedNow = true
         mapping.status = 'active'
@@ -323,6 +352,7 @@ export async function bootstrapOpenCodeNative(ctx, options = {}) {
       // workspace instead of the ungrouped bucket. Reuse an existing workspace
       // by exact cwd; never create arbitrary new workspaces during import.
       if (mapping.status === 'active' && ctx && !options.noWorkspaceAttach) {
+        traceImport(env, 'root.workspace.start', { id: summary.openCodeSessionId, cwd: mapping.cwd })
         try {
           const registry = typeof ctx.get === 'function' ? ctx.get('workspaceRegistry') : null
           const workspaces = registry && typeof registry.list === 'function' ? registry.list() : []
@@ -345,6 +375,7 @@ export async function bootstrapOpenCodeNative(ctx, options = {}) {
         } catch (error) {
           logger.warn?.(`[opencode-native] workspace attach ${mapping.openCodeSessionId}: ${error instanceof Error ? error.message : String(error)}`)
         }
+        traceImport(env, 'root.workspace.done', { id: summary.openCodeSessionId })
       }
       if (mapping.status === 'active' && ctx && !options.noTitleMarker && !materializedNow) {
         try { await ensureOpenCodeTitleMarker(ctx, mapping, summary, logger) } catch (error) {
@@ -353,9 +384,12 @@ export async function bootstrapOpenCodeNative(ctx, options = {}) {
       }
       if (mapping.status === 'active' && publisher) {
         publisher.add(mapping)
+        traceImport(env, 'root.publish.start', { id: summary.openCodeSessionId })
         await publisher.flush()
+        traceImport(env, 'root.publish.done', { id: summary.openCodeSessionId })
       }
     } catch (error) {
+      traceImport(env, 'root.error', { id: summary.openCodeSessionId, error: error instanceof Error ? error.message : String(error) })
       if (isCancelled()) break
       mapping.status = 'error'
       mapping.error = error instanceof Error ? error.message : String(error)
@@ -367,16 +401,19 @@ export async function bootstrapOpenCodeNative(ctx, options = {}) {
     if (!options.noPersistPerItem) {
       // Keep progress durable per session: a later large/failing history must
       // not hide the mappings and ACP resume records already materialized.
-      await saveSessionMap(map, options.mapFile, env)
-      await saveSessionRecords(acpRecords)
+      traceImport(env, 'root.persist.start', { id: summary.openCodeSessionId, status: mapping.status })
+      await persistProgress()
+      traceImport(env, 'root.persist.done', { id: summary.openCodeSessionId, status: mapping.status })
     }
   }
+  traceImport(env, 'root.loop.exit', { processed, cancelled: isCancelled(), results })
   if (isCancelled()) return { results, map, agent, acpRecords }
-  await saveSessionMap(map, options.mapFile, env)
-  await saveSessionRecords(acpRecords)
+  await persistProgress()
   if (publisher) {
+    traceImport(env, 'root.publisher.finish.start', { processed })
     await publisher.finish({ attempts: options.publishAttempts })
     await publisher.republishAll(map)
+    traceImport(env, 'root.publisher.finish.done', { processed })
   }
   return { results, map, agent, acpRecords }
 }

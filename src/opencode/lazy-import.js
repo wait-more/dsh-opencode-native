@@ -7,7 +7,7 @@ import { mergeDiscovered, loadSessionMap, saveSessionMap } from './session-map.j
 /**
  * Discover roots quickly and persist lightweight placeholder mappings. No
  * history is downloaded here: sessions without a native DSH materialization
- * become `hydrating`, while existing native mirrors stay reusable.
+ * become `hydrating`, while existing native mirrors remain reusable.
  */
 export async function discoverLazyOpenCodeSessions({ ctx, client, agent, env = process.env, logger = ctx?.logger ?? console, discover } = {}) {
   agent = agent ?? await ensureOpenCodeAgent()
@@ -36,70 +36,85 @@ export async function discoverLazyOpenCodeSessions({ ctx, client, agent, env = p
 }
 
 /**
- * One-at-a-time hydration queue. A click moves its target to the front and
- * aborts the current fetch when possible; a partially materialized session is
+ * Bounded-concurrency hydration queue (default 1 for compatibility). A click
+ * moves its target to the front; when all slots are busy it aborts one lower
+ * priority fetch to free a slot. An aborted, not-yet-active session is
  * re-queued and resumed by the normal reuse path.
  */
-export function createImportQueue({ initial = [], importOne, isActive, logger = console } = {}) {
+export function createImportQueue({ initial = [], importOne, isActive, logger = console, concurrency = 1 } = {}) {
+  const limit = Math.max(1, Math.min(32, Math.trunc(Number(concurrency)) || 1))
   let pending = [...new Set(initial)]
-  let current = null
-  let controller = null
+  const active = new Map()
   let running = false
   let stopped = false
+  let completion = null
 
   function prioritize(id) {
     if (stopped) return { queued: false, current: false }
-    if (current === id) return { queued: true, current: true }
+    if (active.has(id)) return { queued: true, current: true }
     const index = pending.indexOf(id)
     if (index < 0) return { queued: false, current: false }
     pending.splice(index, 1)
     pending.unshift(id)
-    if (controller) {
-      try { controller.abort() } catch { /* ignore */ }
+    if (active.size >= limit) {
+      const victim = [...active.entries()].reverse().find(([activeId]) => activeId !== id)
+      if (victim) {
+        try { victim[1].abort() } catch { /* ignore */ }
+      }
     }
     return { queued: true, current: false }
+  }
+
+  async function worker() {
+    while (!stopped) {
+      const id = pending.shift()
+      if (id === undefined) break
+      if (active.has(id)) continue
+      const own = new AbortController()
+      active.set(id, own)
+      try {
+        await importOne(id, { signal: own.signal })
+      } catch (error) {
+        if (!stopped) logger.warn?.(`[opencode-native] lazy import ${id} failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      const aborted = own.signal.aborted
+      active.delete(id)
+      if (!stopped && aborted) {
+        let isAct = false
+        try { isAct = Boolean(await isActive?.(id)) } catch { isAct = false }
+        if (!isAct && !pending.includes(id) && !active.has(id)) pending.push(id)
+      }
+    }
   }
 
   function start() {
     if (running || stopped) return
     running = true
-    void (async () => {
-      try {
-        while (!stopped && pending.length > 0) {
-          const id = pending.shift()
-          current = id
-          const own = new AbortController()
-          controller = own
-          try {
-            await importOne(id, { signal: own.signal })
-          } catch (error) {
-            logger.warn?.(`[opencode-native] lazy import ${id} failed: ${error instanceof Error ? error.message : String(error)}`)
-          }
-          if (!stopped && own.signal.aborted) {
-            let active = false
-            try { active = Boolean(await isActive?.(id)) } catch { active = false }
-            if (!active && !pending.includes(id)) pending.push(id)
-          }
-          current = null
-          controller = null
-        }
-      } finally {
-        running = false
-      }
-    })()
+    const workers = Math.min(limit, Math.max(1, pending.length))
+    completion = Promise.all(Array.from({ length: workers }, () => worker())).finally(() => {
+      running = false
+      completion = null
+      if (!stopped && pending.length > 0) start()
+    })
   }
 
   function stop() {
     stopped = true
     pending = []
-    try { controller?.abort() } catch { /* ignore */ }
+    for (const controller of active.values()) {
+      try { controller.abort() } catch { /* ignore */ }
+    }
   }
 
   return {
     prioritize,
     start,
     stop,
-    get current() { return current },
+    async drain() {
+      if (completion) await completion.catch(() => {})
+    },
+    get current() { return active.keys().next().value ?? null },
+    get active() { return [...active.keys()] },
     get pending() { return [...pending] },
   }
 }

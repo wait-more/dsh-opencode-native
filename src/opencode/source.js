@@ -65,10 +65,14 @@ export function createOpenCodeClient(service, options = {}) {
     return requestJson('GET', path, { signal })
   }
 
-  async function listRootSessions({ limit = 500, signal } = {}) {
+  async function listSessions({ limit = 500, signal } = {}) {
     const body = await getJson(`/api/session?limit=${encodeURIComponent(String(limit))}`, signal)
     const all = Array.isArray(body.data) ? body.data : []
-    return all.filter((session) => session && typeof session.id === 'string' && session.id.length > 0 && !session.parentID)
+    return all.filter((session) => session && typeof session.id === 'string' && session.id.length > 0)
+  }
+
+  async function listRootSessions({ limit = 500, signal } = {}) {
+    return (await listSessions({ limit, signal })).filter((session) => !session.parentID)
   }
 
   async function getSession(id, signal) {
@@ -122,7 +126,7 @@ export function createOpenCodeClient(service, options = {}) {
     return true
   }
 
-  return { service: { ...service }, listRootSessions, getSession, getRecentMessages, fetchAllMessages, createSession, deleteSession }
+  return { service: { ...service }, listSessions, listRootSessions, getSession, getRecentMessages, fetchAllMessages, createSession, deleteSession }
 }
 
 export function openCodeSessionSummary(session) {
@@ -135,5 +139,7 @@ export function openCodeSessionSummary(session) {
     model: session.model && session.model.providerID && session.model.id
       ? { providerID: session.model.providerID, id: session.model.id, ...(session.model.variant ? { variant: session.model.variant } : {}) }
       : null,
+    ...(typeof session.parentID === 'string' && session.parentID ? { parentOpenCodeSessionId: session.parentID } : {}),
+    ...(typeof session.agent === 'string' && session.agent ? { agent: session.agent } : {}),
   }
 }

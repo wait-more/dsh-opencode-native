@@ -14,7 +14,8 @@
 - **原生可发现**：DSH 中拥有真正的工作区归属、原始标题、历史、搜索、投影和事件，其他插件可像普通会话一样发现。侧栏只用专用青紫双卡片图标标识，不改标题文字。
 - **DSH → OpenCode**：DSH 发出的用户消息直接进入同一个 OpenCode 会话，由 OpenCode 的模型、工具、权限、上下文与压缩执行；模型切换也发回原会话。
 - **OpenCode → DSH**：TUI/手机端产生的新回合会实时镜像为 DSH 原生 turn/step。长回合开始时即展示，assistant 文本、推理和工具步骤持续追加，不重复也不提前结束。
-- **后台任务提示**：识别 OpenCode 后台 shell 任务的运行与完成 synthetic 消息，在 DSH 中显示运行/完成提示，并继续镜像后台任务自动唤醒的续写。
+- **后台任务提示**：识别 OpenCode 后台 shell 任务与后台 `subagent` 的运行、完成状态，在父会话中显示运行/完成提示，并继续镜像自动唤醒的续写。
+- **原生子智能体**：OpenCode 的 `parentID` 子会话会物化为 DSH 原生一次性子智能体（`origin: "subagent"` + 父会话的 `subagent/catalog`）。在父会话右侧“子智能体”面板展开后，可点击查看每个子会话自己的消息、工具步骤与结果；只读，不从 DSH 给子智能体追加消息。目录只写入**已打开**的父会话：冷父会话先记 `catalogPending`，打开时一次批量追加，避免反复发布/销毁父会话导致侧栏闪烁。
 - **实时生命周期**：订阅 OpenCode 原生事件，自动导入新建根会话，同步删除已删会话，无需重启 DSH。
 - **从 DSH 新建 OpenCode 会话**：空白新 DSH 会话的**工作区、模式所在行**右侧插件选项区有紧凑的 `OpenCode 会话` 选项。选中只记录创建意图并切到 OpenCode 模型；发送第一条消息时才在原服务创建真正的 OpenCode 根会话，并绑定到当前 DSH 草稿。
 - **失败提示一致**：OpenCode 返回的模型额度、认证、上游服务等 provider 错误，与 TUI 一样作为可见的 assistant 提示展示，不再把模型侧错误误报成 DSH 协议失败 `ACP_PROMPT_FAILED`。
@@ -55,7 +56,7 @@ git+https://github.com/wait-more/dsh-opencode-native.git
 
 1. 启动时先通过 OpenCode 原服务的 HTTP API 快速枚举根会话，把尚未物化的会话记为 `hydrating` 并立即在“正在导入 OpenCode”浮动面板中列出标题与工作区；后台队列再逐个拉取完整历史并物化，完成后移除待导入行并转为 DSH 原生会话。
 2. 点击待导入会话会将其提升到队列最前，并尽量中止当前仍在拉取历史的任务；加载完成后自动打开对应原生会话。历史本身仍按单个会话完整拉取，因为 DSH 原生日志是追加式时间线，不能用假的占位 turn 污染。
-3. 把历史翻译成规范的 DSH 原生事件并物化；持久保存 `ses_*` ↔ DSH Session UUID ↔ ACP 会话记录。
+3. 把历史翻译成规范的 DSH 原生事件并物化；持久保存 `ses_*` ↔ DSH Session UUID ↔ ACP 会话记录。根会话全部完成懒导入后，worker 通过 `listSessions` 发现 OpenCode 子会话并低优先级逐个物化为 DSH 一次性子 Session，向父原生日志追加 `subagent/catalog`，同时推送父/子摘要更新客户端投影。
 4. DSH 发消息时，`src/opencode/execution.js` 向 TUI 正在使用的原服务发送 prompt；如需切模型，先更新同一个 OpenCode 会话的模型。随后轮询消息并把增量转成流式更新给 DSH。
 5. OpenCode 外部消息由 `src/opencode/mirror-worker.js` 每约 1.5 秒按持久游标读取；只在完整回合边界提交，长回合则实时打开并逐步写入 DSH 原生 turn。
 6. 全局 SSE `/api/event` 订阅 `session.created`、`session.deleted`；启动、重连及每 60 秒还会对账，弥补事件流断线期间可能遗漏的事件。
@@ -67,7 +68,7 @@ DSH 的标题、时间线、压缩等辅助请求在 DSH 本地处理，不消�
 ### 新建会话
 
 - **DSH 侧发起**：与工作区、模式同一行的 `OpenCode 会话` 默认关闭，只对尚未发送消息且未绑定的空白 DSH 草稿显示。工作区、草稿和正常新建流程照旧，不会立即产生空 OpenCode 会话。开启后默认使用 OpenCode 最近/默认模型，仍可用原模型选择器切换其他 OpenCode 模型；关闭会恢复此前的 DSH 模型。首条消息发送时，Host 调原服务 `POST /api/session`，由 **OpenCode 自己生成正规 `ses_*` ID**（不传自定义 id；OpenCode 虽接受自定义 id，但其 provider/免费额度运行时会拒绝）。每次创建在持久化状态中生成一次性 `creationId`，并写入 OpenCode 会话 `metadata.dshOpencodeNative`；响应丢失时用 `creationId` 对账恢复同一根，重试不会重复创建。绑定 `ses_*` 与当前 DSH Session、cwd、ACP 续接记录后直接把该消息发给原服务。早期错误格式 `ses_dsh…` 的映射会在下次使用时自动重建并清理坏根。
-- 新根会话创建事件进入待导入队列；OpenCode 子会话不会作为顶层 DSH 会话导入。
+- 新根会话创建事件进入待导入队列。OpenCode 子会话不会作为侧栏顶层 DSH 会话导入，而是挂到所属父会话的原生子智能体目录，可只读打开查看。
 - 空会话或首轮仍在生成时暂缓，并约每 2 秒重试；首个完整 turn 出现后自动物化、挂到对应工作区、写入 ACP 续接记录并发布为原生会话（通常数秒内）。
 - 无需重启 DSH。SSE 重连、启动和每分钟全量对账也能发现遗漏的新根会话。
 
@@ -92,7 +93,7 @@ DSH 的标题、时间线、压缩等辅助请求在 DSH 本地处理，不消�
 
 ## 界面
 
-浏览器客户端 `client.js` 注册三处界面：侧栏会话行尾部的小徽标（为 OpenCode 原生会话显示专用图标）、New Session 行 `conversation.hero.options` 官方列表中由宿主统一右对齐的 `OpenCode 会话` 创建选项，以及 `shell.overlay` 中的“正在导入 OpenCode 会话”待导入面板。DSH 侧栏没有向原生工作区列表插入占位行的官方槽位，因此待导入行使用独立浮层而不是伪造原生会话；面板按 OpenCode 最近更新时间排序，默认只显示最近 5 条，更多时通过“展开全部”在固定高度内滚动。点击待导入行会调用同源 `/plugin/dsh-opencode-native/import-priority`，优先完成后通过 `uiWorkspace.openSession` 打开会话。待导入面板与徽标读取同源 `/plugin/dsh-opencode-native/sessions`；新建选项调用同源 `/plugin/dsh-opencode-native/new-session-intent`。当前版本不提供独立设置页或输入框模型选择器，也不添加 `OC · ` 标题前缀。
+浏览器客户端 `client.js` 注册三处界面：侧栏会话行尾部的小徽标（为 OpenCode 原生会话显示专用图标）、New Session 行 `conversation.hero.options` 官方列表中由宿主统一右对齐的 `OpenCode 会话` 创建选项，以及 `shell.overlay` 中的“正在导入 OpenCode 会话”待导入面板。DSH 侧栏没有向原生工作区列表插入占位行的官方槽位，因此待导入行使用独立浮层而不是伪造原生会话；面板按 OpenCode 最近更新时间排序，默认只显示最近 5 条，更多时通过“展开全部”在固定高度内滚动。点击待导入行会调用同源 `/plugin/dsh-opencode-native/import-priority`，优先完成后通过 `uiWorkspace.openSession` 打开会话。待导入面板与徽标读取同源 `/plugin/dsh-opencode-native/sessions`；新建选项调用同源 `/plugin/dsh-opencode-native/new-session-intent`。当前版本不提供独立设置页或输入框模型选择器，也不添加 `OC · ` 标题前缀。OpenCode 子会话复用 DSH 自带右侧“子智能体”活动面板，不需要自定义客户端界面；展开列表后点击条目会打开 DSH 原生只读子会话。
 
 ## 可选环境变量
 
@@ -103,6 +104,7 @@ DSH 的标题、时间线、压缩等辅助请求在 DSH 本地处理，不消�
 | `DSH_OPENCODE_NATIVE_ONLY` | 逗号分隔的 `ses_*` 列表，启动首轮只物化指定会话；后续 SSE 仍会发现新根会话 |
 | `DSH_OPENCODE_NATIVE_BOOTSTRAP_LIMIT` | 限制启动首轮最多物化数量；`0` 或不设为不限制 |
 | `DSH_OPENCODE_NATIVE_KEEP_MIRRORS` | 设为 `1` 时临时禁用插件不隐藏/归档 OpenCode 镜像行 |
+| `DSH_OPENCODE_NATIVE_IMPORT_CONCURRENCY` | 显式覆盖导入并发数（1–16）。默认按可用逻辑核心与当前可用内存自适应：保留约一半核心及 1.5GB/15% 内存余量；根会话按较重任务估算、子会话按较轻任务估算，各自最多 4 路，内存不足时自动降到 1 |
 
 ## 代码结构
 

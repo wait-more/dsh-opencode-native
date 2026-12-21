@@ -160,7 +160,7 @@ export async function hideAllNativeMirrors({ ctx, env = process.env, logger = co
   const map = await loadSessionMap(undefined, env)
   let hidden = 0
   for (const mapping of map.values()) {
-    if (!mapping || mapping.status !== 'active' || !mapping.dshSessionId || mapping.mirrorHidden) continue
+    if (!mapping || mapping.kind === 'subagent' || mapping.status !== 'active' || !mapping.dshSessionId || mapping.mirrorHidden) continue
     try {
       const result = await hideNativeSession(ctx, mapping, { logger })
       if (result.hidden) {

@@ -167,3 +167,28 @@ test('bootstrap waits for a listed title and republishes active sessions after s
   assert.ok(events.every((event) => event.name === 'api-session/added'))
   assert.ok(events.every((event) => event.payload.projections.values.title === '正确的标题'))
 }))
+
+test('concurrent root imports serialize mapping updates and keep every active status', () => withHome(async (dir) => {
+  const env = { ...process.env, DSH_HOME: dir }
+  const agent = openCodeAgentRecord({ env })
+  const roots = [
+    { id: 'ses_parallel_a', title: 'A', location: { directory: 'C:\\a' }, time: { created: 1, updated: 1 } },
+    { id: 'ses_parallel_b', title: 'B', location: { directory: 'C:\\b' }, time: { created: 2, updated: 2 } },
+  ]
+  const initial = new Map(roots.map((root) => [root.id, { openCodeSessionId: root.id, dshSessionId: dshSessionIdFor(root.id), status: 'hydrating', title: root.title, cwd: root.location.directory }]))
+  await saveSessionMap(initial, undefined, env)
+  const client = { async fetchAllMessages(id) { return [{ id: 'u_' + id, type: 'user', text: 'x', time: { created: 1 } }, { id: 'idle_' + id, type: 'idle', time: { created: 2 } }] } }
+  await Promise.all(roots.map((root) => bootstrapOpenCodeNative(null, {
+    env, agent, client,
+    discover: async () => roots,
+    only: [root.id],
+    limit: 1,
+    sessionExists: () => false,
+    materialize: async () => { await new Promise((resolve) => setTimeout(resolve, 20)); return {} },
+    noPublish: true,
+    logger: { warn() {} },
+  })))
+  const saved = await loadSessionMap(undefined, env)
+  assert.equal(saved.get('ses_parallel_a').status, 'active')
+  assert.equal(saved.get('ses_parallel_b').status, 'active')
+}))

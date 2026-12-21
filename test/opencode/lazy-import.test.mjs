@@ -6,6 +6,7 @@ import { join } from 'node:path'
 
 import { openCodeAgentRecord } from '../../src/opencode/bootstrap.js'
 import { discoverLazyOpenCodeSessions, createImportQueue } from '../../src/opencode/lazy-import.js'
+import { resolveImportConcurrency } from '../../src/opencode/concurrency.js'
 import { loadSessionMap, saveSessionMap, dshSessionIdFor } from '../../src/opencode/session-map.js'
 
 async function withHome(fn) {
@@ -86,4 +87,46 @@ test('priority import aborts a fetch in progress and runs the clicked session ne
     assert.equal(queue.current, null)
     assert.deepEqual(queue.pending, [])
   } finally { queue.stop() }
+})
+
+test('bounded concurrent hydration runs multiple roots without exceeding the configured limit', async () => {
+  let activeNow = 0
+  let maxActive = 0
+  const started = []
+  const queue = createImportQueue({
+    initial: ['a', 'b', 'c', 'd', 'e', 'f'],
+    concurrency: 3,
+    importOne: async (id) => {
+      started.push(id)
+      activeNow += 1
+      maxActive = Math.max(maxActive, activeNow)
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      activeNow -= 1
+    },
+    isActive: async () => true,
+    logger: { warn() {} },
+  })
+  try {
+    queue.start()
+    await new Promise((resolve) => setTimeout(resolve, 8))
+    assert.deepEqual(started, ['a', 'b', 'c'])
+    assert.equal(maxActive, 3)
+    await queue.drain()
+    assert.equal(started.length, 6)
+    assert.equal(maxActive, 3)
+    assert.equal(queue.current, null)
+  } finally { queue.stop() }
+})
+
+test('adaptive import concurrency follows logical cores and available memory headroom', () => {
+  const GIB = 1024 ** 3
+  const machine = { parallelism: 12, totalBytes: 16 * GIB, freeBytes: 5.1 * GIB }
+  assert.equal(resolveImportConcurrency({}, { role: 'root', ...machine }), 3)
+  assert.equal(resolveImportConcurrency({}, { role: 'subagent', ...machine }), 4)
+  assert.equal(resolveImportConcurrency({}, { role: 'root', parallelism: 4, totalBytes: 16 * GIB, freeBytes: 12 * GIB }), 2)
+  assert.equal(resolveImportConcurrency({}, { role: 'subagent', parallelism: 4, totalBytes: 16 * GIB, freeBytes: 12 * GIB }), 2)
+  assert.equal(resolveImportConcurrency({}, { role: 'root', parallelism: 2, totalBytes: 16 * GIB, freeBytes: 12 * GIB }), 1)
+  assert.equal(resolveImportConcurrency({}, { role: 'subagent', parallelism: 12, totalBytes: 16 * GIB, freeBytes: 1.5 * GIB }), 1)
+  assert.equal(resolveImportConcurrency({ DSH_OPENCODE_NATIVE_IMPORT_CONCURRENCY: '5' }, { role: 'root', ...machine }), 5)
+  assert.equal(resolveImportConcurrency({ DSH_OPENCODE_NATIVE_IMPORT_CONCURRENCY: '999' }, { role: 'root', ...machine }), 16)
 })
