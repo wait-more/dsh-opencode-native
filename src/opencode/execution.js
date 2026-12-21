@@ -10,6 +10,15 @@
 import { readOpenCodeService } from './source.js'
 import { newMessagesAfterCursor } from './mirror.js'
 import { openCodeFailureText } from './failure.js'
+import { traceImport } from './trace.js'
+import { streamOpenCodeEvents } from './events.js'
+
+const LIVE_EVENT_TYPES = [
+  'session.step.started', 'session.step.first-token', 'session.step.ended',
+  'session.reasoning.started', 'session.reasoning.delta',
+  'session.text.delta', 'session.text.ended',
+  'session.tool.called', 'session.tool.progress', 'session.tool.success', 'session.tool.failed',
+]
 
 const sleep = (ms, signal) => new Promise((resolve, reject) => {
   if (signal?.aborted) return reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
@@ -87,12 +96,14 @@ export async function runOpenCodeOriginalTurn({ ocSessionId, promptText, model, 
   const beforeBody = await request(`/api/session/${encoded}/message?limit=200`, { signal })
   const before = Array.isArray(beforeBody?.data) ? beforeBody.data : []
   const baselineId = before[0]?.id ?? null
+  traceImport(process.env, 'exec.baseline', { ocSessionId, baselineId })
 
-  const promptBody = await request(`/api/session/${encoded}/prompt`, { method: 'POST', body: { text: promptText }, signal })
-  const promptMessage = promptBody?.data ?? {}
-  const startedAt = Number.isFinite(promptMessage?.time?.created) ? promptMessage.time.created : Date.now()
-
-  const emit = typeof sink === 'function' ? sink : () => {}
+  let emittedUpdates = 0
+  const emitSink = typeof sink === 'function' ? sink : () => {}
+  const emit = (update) => {
+    emittedUpdates += 1
+    emitSink(update)
+  }
   const seen = new Map()
   const emitMessages = (data) => {
     let fresh = baselineId ? newMessagesAfterCursor(data, baselineId) : []
@@ -146,6 +157,90 @@ export async function runOpenCodeOriginalTurn({ ocSessionId, promptText, model, 
     }
   }
 
+  const stateFor = (assistantMessageID) => {
+    let state = seen.get(assistantMessageID)
+    if (!state) {
+      state = { reasoning: 0, text: 0, tools: new Map(), failure: false }
+      seen.set(assistantMessageID, state)
+    }
+    return state
+  }
+  const titleOfLiveTool = (data) => {
+    const native = data.native && typeof data.native === 'object' ? data.native : {}
+    const fn = native.function && typeof native.function === 'object' ? native.function : {}
+    return [native.name, native.tool, fn.name, native.title].find((value) => typeof value === 'string' && value.length > 0) || ''
+  }
+  const handleLiveEvent = (event) => {
+    const data = event?.payload?.data && typeof event.payload.data === 'object' ? event.payload.data : event?.payload ?? {}
+    const id = typeof data.assistantMessageID === 'string' ? data.assistantMessageID : ''
+    if (!id) return
+    const state = stateFor(id)
+    if (event.type === 'session.reasoning.delta' && typeof data.delta === 'string' && data.delta.length > 0) {
+      emit({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: data.delta } })
+      state.reasoning += data.delta.length
+      return
+    }
+    if (event.type === 'session.text.delta' && typeof data.delta === 'string' && data.delta.length > 0) {
+      emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: data.delta } })
+      state.text += data.delta.length
+      return
+    }
+    if (event.type === 'session.tool.called' && typeof data.id === 'string') {
+      const title = titleOfLiveTool(data) || 'tool'
+      if (!state.tools.has(data.id)) {
+        emit({ sessionUpdate: 'tool_call', toolCallId: data.id, title, status: 'pending' })
+        state.tools.set(data.id, 'pending')
+      }
+      return
+    }
+    if ((event.type === 'session.tool.progress' || event.type === 'session.tool.success' || event.type === 'session.tool.failed') && typeof data.id === 'string') {
+      const status = event.type === 'session.tool.success' ? 'completed' : event.type === 'session.tool.failed' ? 'failed' : 'running'
+      const title = titleOfLiveTool(data)
+      const previous = state.tools.get(data.id)
+      const titleField = title ? { title } : {}
+      if (previous === undefined) emit({ sessionUpdate: 'tool_call', toolCallId: data.id, ...(title ? { title } : { title: 'tool' }), status })
+      else if (previous !== status) emit({ sessionUpdate: 'tool_call_update', toolCallId: data.id, ...titleField, status })
+      state.tools.set(data.id, status)
+    }
+  }
+
+  let liveAbort = null
+  const eventSource = deps.eventSource ?? (deps.fetch === undefined ? streamOpenCodeEvents : null)
+  if (eventSource) {
+    const controller = new AbortController()
+    liveAbort = controller
+    const onAbort = () => controller.abort()
+    signal?.addEventListener('abort', onAbort, { once: true })
+    let resolveReady
+    const ready = new Promise((resolve) => { resolveReady = resolve })
+    traceImport(process.env, 'exec.sse.start', { ocSessionId })
+    void (async () => {
+      try {
+        for await (const event of eventSource({
+          types: LIVE_EVENT_TYPES,
+          signal: controller.signal,
+          readService: async () => service,
+          onReady: () => resolveReady(),
+        })) {
+          if (event.sessionID !== ocSessionId) continue
+          traceImport(process.env, 'exec.sse.event', { ocSessionId, type: event.type })
+          handleLiveEvent(event)
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) traceImport(process.env, 'exec.sse.error', { ocSessionId, name: error?.name ?? null, message: error instanceof Error ? error.message : String(error) })
+      } finally {
+        resolveReady()
+        traceImport(process.env, 'exec.sse.end', { ocSessionId })
+      }
+    })()
+    await Promise.race([ready, sleep(500)])
+    traceImport(process.env, 'exec.sse.ready', { ocSessionId, connected: !controller.signal.aborted })
+  }
+
+  const promptBody = await request(`/api/session/${encoded}/prompt`, { method: 'POST', body: { text: promptText }, signal })
+  const promptMessage = promptBody?.data ?? {}
+  traceImport(process.env, 'exec.prompt.returned', { ocSessionId, promptId: promptMessage?.id ?? null })
+
   const deadline = Date.now() + maxWaitMs
   try {
     for (;;) {
@@ -153,10 +248,13 @@ export async function runOpenCodeOriginalTurn({ ocSessionId, promptText, model, 
       await sleep(pollMs, signal)
       const body = await request(`/api/session/${encoded}/message?limit=200`, { signal })
       const data = Array.isArray(body?.data) ? body.data : []
+      const beforeEmit = emittedUpdates
       emitMessages(data)
       const fresh = baselineId ? newMessagesAfterCursor(data, baselineId) : data.slice().reverse()
       const idle = Array.isArray(fresh) ? fresh.find((message) => message && message.type === 'idle') : null
+      if (idle || emittedUpdates !== beforeEmit || Date.now() % 4000 < pollMs) traceImport(process.env, 'exec.poll', { ocSessionId, baselineId, newest: data[0]?.id ?? null, newestType: data[0]?.type ?? null, newestFinish: data[0]?.finish ?? data[0]?.outcome ?? null, fresh: Array.isArray(fresh) ? fresh.length : null, idle: idle?.id ?? null, emitted: emittedUpdates })
       if (idle) {
+        traceImport(process.env, 'exec.idle.hit', { ocSessionId, idleId: idle.id, outcome: idle.outcome })
         if (idle.outcome === 'failed' || idle.error) {
           const assistant = Array.isArray(fresh) ? fresh.findLast((message) => message && message.type === 'assistant' && openCodeFailureText(message)) : null
           if (assistant) {
@@ -178,10 +276,13 @@ export async function runOpenCodeOriginalTurn({ ocSessionId, promptText, model, 
       if (Date.now() > deadline) throw new Error('OpenCode turn timed out while waiting for idle')
     }
   } catch (error) {
+    traceImport(process.env, 'exec.catch', { ocSessionId, signalAborted: signal?.aborted === true, name: error?.name ?? null, message: error instanceof Error ? error.message : String(error) })
     if (signal?.aborted || error?.name === 'AbortError') {
       try { await request(`/api/session/${encoded}/abort`, { method: 'POST', body: {} }) } catch { /* best effort */ }
       return { outcome: { stopReason: 'cancelled', cancelled: true }, note: null }
     }
     throw error
+  } finally {
+    try { liveAbort?.abort() } catch { /* already closed */ }
   }
 }

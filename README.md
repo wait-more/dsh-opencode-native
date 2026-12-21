@@ -14,7 +14,7 @@
 - **原生可发现**：DSH 中拥有真正的工作区归属、原始标题、历史、搜索、投影和事件，其他插件可像普通会话一样发现。侧栏只用专用青紫双卡片图标标识，不改标题文字。
 - **DSH → OpenCode**：DSH 发出的用户消息直接进入同一个 OpenCode 会话，由 OpenCode 的模型、工具、权限、上下文与压缩执行；模型切换也发回原会话。
 - **OpenCode → DSH**：TUI/手机端产生的新回合会实时镜像为 DSH 原生 turn/step。长回合开始时即展示，assistant 文本、推理和工具步骤持续追加，不重复也不提前结束。
-- **原生后台任务**：OpenCode 后台 shell 通过 `/api/experimental/job` 发现，并以 DSH 原生 job 显示在右侧“后台任务”面板，支持实时输出、退出码和用户停止转发到 OpenCode。后台完成后父会话的自动唤醒续写仍会镜像；不再向时间线写入运行/完成文字提示。后台 `subagent` 仍按其原生子智能体/自动续写链路处理。
+- **原生后台任务**：OpenCode 后台 shell 按各会话工作目录通过 `/api/shell` 发现，并以 DSH 原生 **unowned job** 显示在右侧“后台任务”面板，标签带来源会话标题；因此每个 DSH 会话都能看到全部 OpenCode 后台任务，但 DSH 不会向任何 Agent 投递额外的完成通知（完成只由 OpenCode 自己的 synthetic 唤醒驱动）。支持实时输出、退出码和用户停止转发到 OpenCode。后台完成后父会话的自动唤醒续写仍会镜像；不再向时间线写入运行/完成文字提示。后台 `subagent` 仍按其原生子智能体/自动续写链路处理。
 - **原生子智能体**：OpenCode 的 `parentID` 子会话会物化为 DSH 原生一次性子智能体（`origin: "subagent"` + 父会话的 `subagent/catalog`）。在父会话右侧“子智能体”面板展开后，可点击查看每个子会话自己的消息、工具步骤与结果；只读，不从 DSH 给子智能体追加消息。目录只写入**已打开**的父会话：冷父会话先记 `catalogPending`，打开时一次批量追加，避免反复发布/销毁父会话导致侧栏闪烁。
 - **OpenCode 提问（Form / Questions）**：识别 OpenCode 2.6 的 pending form，按会话工作目录对账并订阅 `form.created/replied/cancelled`。普通文本/选项/多选/自定义/布尔/数字问题优先映射为 **DSH 原生 `userQuestions` 问答卡**，通过目标 DSH 会话的 live Agent 展示，桌面与手机官方客户端共用同一通道；原生通道无法表达的 `when` 条件字段或 OpenCode 外部组件表单，在桌面端用插件 overlay 模态框兜底。回答通过原服务 `POST .../form/{id}/reply` 回传，原生“跳过”或桌面取消会取消原 form。
 - **实时生命周期**：订阅 OpenCode 原生事件，自动导入新建根会话，同步删除已删会话，无需重启 DSH。
@@ -68,7 +68,7 @@ DSH 的标题、时间线、压缩等辅助请求在 DSH 本地处理，不消�
 
 ### 新建会话
 
-- **DSH 侧发起**：与工作区、模式同一行的 `OpenCode 会话` 默认关闭，只对尚未发送消息且未绑定的空白 DSH 草稿显示。工作区、草稿和正常新建流程照旧，不会立即产生空 OpenCode 会话。开启后默认使用 OpenCode 最近/默认模型；新会话开关会强制刷新一次模型目录，若目录只有合成 `default`，会自动执行 ACP probe（`testAgent('opencode')`）发现模型后再选择，不需要单独进设置页测试连接。模型选择器读取 ACP 模型目录时，缓存超过 5 分钟会自动重新 probe 并发布 `models-updated`；刷新失败保留旧目录用于可用模型选择，30 秒后才再重试，避免频繁拉起子进程。仍可用原模型选择器切换其他 OpenCode 模型；关闭会恢复此前的 DSH 模型。首条消息发送时，Host 调原服务 `POST /api/session`，由 **OpenCode 自己生成正规 `ses_*` ID**（不传自定义 id；OpenCode 虽接受自定义 id，但其 provider/免费额度运行时会拒绝）。每次创建在持久化状态中生成一次性 `creationId`，并写入 OpenCode 会话 `metadata.dshOpencodeNative`；响应丢失时用 `creationId` 对账恢复同一根，重试不会重复创建。绑定 `ses_*` 与当前 DSH Session、cwd、ACP 续接记录后直接把该消息发给原服务。早期错误格式 `ses_dsh…` 的映射会在下次使用时自动重建并清理坏根。
+- **DSH 侧发起**：与工作区、模式同一行的 `OpenCode 会话` 默认关闭，只对尚未发送消息且未绑定的空白 DSH 草稿显示。工作区、草稿和正常新建流程照旧，不会立即产生空 OpenCode 会话。开启后默认使用 OpenCode 最近/默认模型；新会话开关会强制刷新一次模型目录，若目录只有合成 `default`，会自动执行 ACP probe（`testAgent('opencode')`）发现模型后再选择，不需要单独进设置页测试连接。模型选择器读取 ACP 模型目录时，缓存超过 5 分钟会在**后台异步**重新 probe（读取立即返回当前缓存，绝不阻塞 DSH 模型解析/Agent turn），完成后发布 `models-updated`；刷新失败保留旧目录用于可用模型选择，30 秒后才再重试，避免频繁拉起子进程。仍可用原模型选择器切换其他 OpenCode 模型；关闭会恢复此前的 DSH 模型。首条消息发送时，Host 调原服务 `POST /api/session`，由 **OpenCode 自己生成正规 `ses_*` ID**（不传自定义 id；OpenCode 虽接受自定义 id，但其 provider/免费额度运行时会拒绝）。每次创建在持久化状态中生成一次性 `creationId`，并写入 OpenCode 会话 `metadata.dshOpencodeNative`；响应丢失时用 `creationId` 对账恢复同一根，重试不会重复创建。绑定 `ses_*` 与当前 DSH Session、cwd、ACP 续接记录后直接把该消息发给原服务。早期错误格式 `ses_dsh…` 的映射会在下次使用时自动重建并清理坏根。
 - 新根会话创建事件进入待导入队列。OpenCode 子会话不会作为侧栏顶层 DSH 会话导入，而是挂到所属父会话的原生子智能体目录，可只读打开查看。
 - 空会话或首轮仍在生成时暂缓，并约每 2 秒重试；首个完整 turn 出现后自动物化、挂到对应工作区、写入 ACP 续接记录并发布为原生会话（通常数秒内）。
 - 无需重启 DSH。SSE 重连、启动和每分钟全量对账也能发现遗漏的新根会话。

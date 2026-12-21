@@ -115,7 +115,7 @@ function listedSummaryTitle(item) {
  * Coalesce startup UI publications into throttled full-list reads. Polling the
  * whole Session list once per imported mapping made large libraries O(n²).
  */
-function createStartupPublisher(ctx, { logger, isCancelled = () => false, minIntervalMs = 1500, pollMs = 200 } = {}) {
+function createStartupPublisher(ctx, { logger, env = process.env, isCancelled = () => false, minIntervalMs = 1500, pollMs = 200 } = {}) {
   const pending = new Map()
   let lastListAt = 0
   const controller = () => (ctx && typeof ctx.get === 'function' ? ctx.get('sessionController') : null)
@@ -169,16 +169,26 @@ function createStartupPublisher(ctx, { logger, isCancelled = () => false, minInt
       }
     },
     /** Re-emit every active row once at the end to cover events sent before the client connected. */
-    async republishAll(map) {
-      if (isCancelled()) return
+    async republishAll(map, { rootsOnly = false } = {}) {
+      if (isCancelled()) return 0
       const items = await readList()
-      if (!items) return
+      if (!items) return 0
+      traceImport(env, 'publisher.list', { total: items.length })
+      let emitted = 0
       for (const mapping of map.values()) {
-        if (isCancelled()) return
+        if (isCancelled()) return emitted
         if (!mapping || mapping.status !== 'active' || mapping.mirrorHidden) continue
+        if (rootsOnly && mapping.kind === 'subagent') continue
         const item = items.find((row) => row && String(row.sessionId) === mapping.dshSessionId)
-        if (item) ctx.emit('api-session/added', item)
+        if (item) {
+          ctx.emit('api-session/added', item)
+          emitted += 1
+        } else {
+          traceImport(env, 'publisher.missing', { ocId: mapping.openCodeSessionId, dshId: mapping.dshSessionId })
+        }
       }
+      traceImport(env, 'publisher.republished', { emitted })
+      return emitted
     },
     get size() { return pending.size },
   }
@@ -264,6 +274,7 @@ export async function bootstrapOpenCodeNative(ctx, options = {}) {
   const publisher = ctx && !options.noPublish
     ? createStartupPublisher(ctx, {
       logger,
+      env,
       isCancelled,
       minIntervalMs: options.publishMinIntervalMs,
       pollMs: options.publishDelayMs,
@@ -416,4 +427,17 @@ export async function bootstrapOpenCodeNative(ctx, options = {}) {
     traceImport(env, 'root.publisher.finish.done', { processed })
   }
   return { results, map, agent, acpRecords }
+}
+
+/**
+ * Re-announce active mirrored rows to the Host API/client. The initial import
+ * can finish before a reloaded desktop/mobile client has subscribed, and DSH
+ * removes rows on session/disposed; periodic republication is the self-heal
+ * that keeps the sidebar complete without manual hot reloads.
+ */
+export async function republishActiveSessions(ctx, { env = process.env, logger = console, map = null } = {}) {
+  if (!ctx || typeof ctx.emit !== 'function') return 0
+  const records = map ?? await loadSessionMap(undefined, env)
+  const publisher = createStartupPublisher(ctx, { logger, env })
+  return publisher.republishAll(records, { rootsOnly: true })
 }

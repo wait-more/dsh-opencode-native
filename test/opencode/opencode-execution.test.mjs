@@ -50,6 +50,48 @@ test('original-server transport posts real prompt to same session and streams to
   assert.ok(updates.some((u) => u.sessionUpdate === 'agent_message_chunk' && u.content.text === '已经改好。'))
 })
 
+test('live SSE deltas and tool lifecycle reach the DSH sink before the final idle poll', async () => {
+  const oldIdle = { id: 'oldIdle', type: 'idle', time: { created: 1 } }
+  const user = { id: 'u-live', type: 'user', time: { created: 100 }, text: '检查文件' }
+  const finalStep = { id: 'a-live', type: 'assistant', time: { created: 101, completed: 190 }, finish: 'stop', content: [{ type: 'text', text: 'OK' }] }
+  const finished = { id: 'idle-live', type: 'idle', time: { created: 200 }, outcome: 'succeeded' }
+  let messages = [oldIdle]
+  const fakeFetch = async (url, options = {}) => {
+    const path = new URL(url).pathname
+    if (path.endsWith('/message')) return response({ data: messages })
+    if (path.endsWith('/prompt')) return response({ data: user })
+    if (/\/api\/session\/ses_live$/.test(path)) return response({ data: { id: 'ses_live', model: { providerID: 'opencode', id: 'free' } } })
+    throw new Error('unexpected ' + options.method + ' ' + path)
+  }
+  const updates = []
+  let liveReady = false
+  async function* eventSource({ onReady, types }) {
+    assert.ok(Array.isArray(types) && types.includes('session.tool.called') && types.includes('session.text.delta'))
+    onReady()
+    liveReady = true
+    yield { type: 'session.text.delta', sessionID: 'ses_live', payload: { data: { assistantMessageID: 'a-live', delta: 'O' } } }
+    yield { type: 'session.text.delta', sessionID: 'ses_other', payload: { data: { assistantMessageID: 'other', delta: 'NOISE' } } }
+    yield { type: 'session.tool.called', sessionID: 'ses_live', payload: { data: { assistantMessageID: 'a-live', id: 'call_live', native: { function: { name: 'shell' } } } } }
+    yield { type: 'session.tool.progress', sessionID: 'ses_live', payload: { data: { assistantMessageID: 'a-live', id: 'call_live', metadata: {} } } }
+    yield { type: 'session.text.delta', sessionID: 'ses_live', payload: { data: { assistantMessageID: 'a-live', delta: 'K' } } }
+    yield { type: 'session.tool.success', sessionID: 'ses_live', payload: { data: { assistantMessageID: 'a-live', id: 'call_live', content: [] } } }
+    messages = [finished, finalStep, user, oldIdle]
+  }
+  const result = await runOpenCodeOriginalTurn({ ocSessionId: 'ses_live', promptText: '检查文件', sink: (u) => updates.push(u), pollMs: 2 }, {
+    fetch: fakeFetch, eventSource,
+    readService: async () => ({ url: 'http://127.0.0.1:1', password: 'p' }),
+  })
+  assert.equal(result.outcome.stopReason, 'end_turn')
+  assert.equal(result.lastMessageId, 'idle-live')
+  assert.equal(liveReady, true)
+  assert.equal(updates.filter((u) => u.sessionUpdate === 'agent_message_chunk').map((u) => u.content.text).join(''), 'OK')
+  assert.deepEqual(updates.filter((u) => u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update').map((u) => [u.sessionUpdate, u.toolCallId, u.title, u.status]), [
+    ['tool_call', 'call_live', 'shell', 'pending'],
+    ['tool_call_update', 'call_live', undefined, 'running'],
+    ['tool_call_update', 'call_live', undefined, 'completed'],
+  ])
+})
+
 test('transport omits background text hints at first idle and returns exact idle cursor for later wake', async () => {
   const oldIdle = { id: 'oldIdle', type: 'idle', time: { created: 1 } }
   const user = { id: 'u-bg', type: 'user', time: { created: 100 }, text: '生成片子' }

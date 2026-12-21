@@ -26,7 +26,7 @@
  */
 
 import { createAcpManager } from './acp/manager.js';
-import { bootstrapOpenCodeNative, ensureOpenCodeAgent } from './opencode/bootstrap.js';
+import { bootstrapOpenCodeNative, ensureOpenCodeAgent, republishActiveSessions } from './opencode/bootstrap.js';
 import { readOpenCodeService, createOpenCodeClient } from './opencode/source.js';
 import { createMirrorWorker } from './opencode/mirror-worker.js';
 import { loadSessionMap } from './opencode/session-map.js';
@@ -220,10 +220,27 @@ export function apply(ctx) {
   let mirrorWorker = null;
   let formService = null;
   let nativeShellJobs = null;
+  let sessionListTimer = null;
+  let sessionListPublishing = false;
   const nativeQuestionBridge = createNativeQuestionBridge({ ctx, logger: ctx.logger ?? console });
   let importQueue = null;
   let unloading = false;
   let initPromise = Promise.resolve(null);
+
+  const startSessionListRepublisher = () => {
+    if (sessionListTimer !== null || unloading) return
+    const publish = async () => {
+      if (unloading || sessionListPublishing) return
+      sessionListPublishing = true
+      try { await republishActiveSessions(ctx, { env: process.env, logger: ctx.logger ?? console }) }
+      catch { /* best effort: next tick retries */ }
+      finally { sessionListPublishing = false }
+    }
+    sessionListTimer = setInterval(() => { void publish() }, 5000)
+    sessionListTimer.unref?.()
+    const first = setTimeout(() => { void publish() }, 500)
+    first.unref?.()
+  }
 
   initPromise = (async () => {
     // 1) The fork's ACP route must know its OpenCode agent before ACP reads
@@ -257,8 +274,9 @@ export function apply(ctx) {
     mirrorWorker.start();
     formService = createFormService({ client, env: process.env, logger: ctx.logger ?? console, nativeBridge: nativeQuestionBridge });
     formService.start();
-    nativeShellJobs = createNativeShellJobBridge({ ctx, client, env: process.env, logger: ctx.logger ?? console, releaseSession: (dshSessionId) => mirrorWorker.releaseNativeSession(dshSessionId) });
+    nativeShellJobs = createNativeShellJobBridge({ ctx, client, env: process.env, logger: ctx.logger ?? console });
     nativeShellJobs.start();
+    startSessionListRepublisher();
       return null;
     }
     // Lazy startup: discover every root first so pending rows can appear
@@ -296,8 +314,9 @@ export function apply(ctx) {
     mirrorWorker.start();
     formService = createFormService({ client, env: process.env, logger: ctx.logger ?? console, nativeBridge: nativeQuestionBridge });
     formService.start();
-    nativeShellJobs = createNativeShellJobBridge({ ctx, client, env: process.env, logger: ctx.logger ?? console, releaseSession: (dshSessionId) => mirrorWorker.releaseNativeSession(dshSessionId) });
+    nativeShellJobs = createNativeShellJobBridge({ ctx, client, env: process.env, logger: ctx.logger ?? console });
     nativeShellJobs.start();
+    startSessionListRepublisher();
   })().catch((error) => {
     if (unloading) return null;
     ctx.logger?.warn?.(`[opencode-native] initialization failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -675,8 +694,9 @@ export function apply(ctx) {
       try { disposeFormReplyRoute(); } catch { /* ignore */ }
       try { disposeFormCancelRoute(); } catch { /* ignore */ }
       try { formService?.stop(); } catch { /* ignore */ }
+      if (sessionListTimer !== null) { clearInterval(sessionListTimer); sessionListTimer = null }
       try { nativeShellJobs?.stop(); } catch { /* ignore */ }
-      try { mirrorWorker?.stop(); } catch { /* ignore */ }
+      try { await mirrorWorker?.stopAndWait?.(); } catch { /* ignore */ }
       try { importQueue?.stop(); } catch { /* ignore */ }
       // Wait for an in-flight startup bootstrap before clearing derived data,
       // otherwise it could recreate mappings/sessions after cleanup.

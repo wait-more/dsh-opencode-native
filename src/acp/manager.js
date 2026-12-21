@@ -12,6 +12,7 @@ import { statSync } from 'node:fs';
 import { createAcpRunner } from './acp-client.js';
 import { createAcpChatProvider } from './chat-provider.js';
 import { createAcpWorkspace } from './workspace.js';
+import { traceImport } from '../opencode/trace.js';
 import {
   buildCandidates,
   detectCandidates,
@@ -932,19 +933,32 @@ export function createAcpManager(ctx) {
 
   /** Force one probe and model-cache refresh for an ACP provider. */
   async function refreshModels(provider) {
+    traceImport(process.env, 'acp.models.force', { provider });
     const info = typeof chat.modelsInfo === 'function' ? chat.modelsInfo(provider) : null;
     if (!info?.agentId) return { ok: false, error: 'agent does not exist' };
     return refreshAgentModels(info.agentId);
   }
 
+  function refreshModelsInBackground(agentId) {
+    traceImport(process.env, 'acp.models.refresh.start', { agentId });
+    void refreshAgentModels(agentId).then((result) => {
+      traceImport(process.env, 'acp.models.refresh.end', { agentId, ok: result.ok, error: result.error });
+      if (!result.ok) logger.warn?.(`[acp-agents] could not refresh models for "${agentId}": ${result.error}`);
+    });
+  }
+
   async function listModels(provider) {
     const info = typeof chat.modelsInfo === 'function' ? chat.modelsInfo(provider) : null;
+    traceImport(process.env, 'acp.models.list', { provider, cachedAt: info?.cachedAt ?? null, hasModels: info?.hasModels ?? null });
     if (info?.agentId) {
       const lastAttempt = modelRefreshAttempts.get(info.agentId) ?? 0;
       const stale = !info.hasModels || info.cachedAt <= 0 || Date.now() - info.cachedAt >= MODEL_CATALOG_TTL_MS;
       if (stale && Date.now() - lastAttempt >= MODEL_REFRESH_RETRY_MS) {
-        const result = await refreshAgentModels(info.agentId);
-        if (!result.ok) logger.warn?.(`[acp-agents] could not refresh models for "${info.agentId}": ${result.error}`);
+        // Never make model resolution await a subprocess probe: DSH Agent
+        // turn startup reads the catalog too. Serve the current cache
+        // immediately and publish updated models asynchronously when the
+        // refresh finishes.
+        refreshModelsInBackground(info.agentId);
       }
     }
     return chat.listModels(provider);

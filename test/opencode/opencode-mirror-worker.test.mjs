@@ -202,3 +202,72 @@ test('external live turn launching background job carries pending id to final st
     worker.stop()
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
+
+test('mirror worker yields while the native session already has an open DSH-originated turn', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-mirror-open-'))
+  const env = { ...process.env, DSH_HOME: dir }
+  try {
+    const oc = 'ses_busy_native'
+    const dshId = 'dsh-busy-native'
+    await saveSessionMap(new Map([[oc, { openCodeSessionId: oc, dshSessionId: dshId, agentId: 'opencode', cwd: 'C:\\w', status: 'active', lastMirroredMessageId: 'old' }]]), undefined, env)
+    const recent = [{ id: 'u-user', type: 'user', time: { created: 20 }, text: 'typed in DSH' }, { id: 'old', type: 'idle', time: { created: 10 } }]
+    let nativeEvents = [{ type: 'turn/start', data: { turn: 9 } }]
+    const opened = []
+    const worker = createMirrorWorker({
+      ctx: {
+        logger: { info() {}, warn() {} },
+        sessions: { get: (id) => id === dshId ? { snapshotEvents: () => nativeEvents } : null },
+      },
+      env,
+      client: { async getRecentMessages() { return recent } },
+      openTurn: async (_ctx, _id, message) => { opened.push(message.id); return 10 },
+    })
+    await worker.tick()
+    assert.deepEqual(opened, [])
+    let saved = (await loadSessionMap(undefined, env)).get(oc)
+    assert.equal(saved.mirrorOpenTurn, undefined)
+    nativeEvents = [...nativeEvents, { type: 'turn/end', data: { turn: 9 } }]
+    await worker.tick()
+    assert.deepEqual(opened, ['u-user'])
+    saved = (await loadSessionMap(undefined, env)).get(oc)
+    assert.equal(saved.mirrorOpenTurn, 10)
+    worker.stop()
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('mirror worker yields before completed-message append while a native turn is open', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-mirror-busy-'))
+  const env = { ...process.env, DSH_HOME: dir }
+  try {
+    const oc = 'ses_busy_append'
+    const dshId = 'dsh-busy-append'
+    await saveSessionMap(new Map([[oc, { openCodeSessionId: oc, dshSessionId: dshId, agentId: 'opencode', cwd: 'C:\\w', status: 'active', lastMirroredMessageId: 'old' }]]), undefined, env)
+    const recent = [
+      { id: 'new-idle', type: 'idle', time: { created: 30 }, outcome: 'succeeded' },
+      { id: 'new-assistant', type: 'assistant', finish: 'stop', time: { created: 20, completed: 25 }, content: [{ type: 'text', text: 'DSH 自己正在写这轮' }] },
+      { id: 'new-user', type: 'user', time: { created: 15 }, text: 'typed in DSH' },
+      { id: 'old', type: 'idle', time: { created: 10 } },
+    ]
+    let nativeEvents = [{ type: 'turn/start', data: { turn: 7 } }]
+    const appended = []
+    const worker = createMirrorWorker({
+      ctx: {
+        logger: { info() {}, warn() {} },
+        sessions: { get: (id) => id === dshId ? { snapshotEvents: () => nativeEvents } : null },
+      },
+      env,
+      client: { async getRecentMessages() { return recent } },
+      append: async (_ctx, _id, messages) => { appended.push(messages.map((message) => message.id)) },
+    })
+    await worker.tick()
+    assert.deepEqual(appended, [])
+    let saved = (await loadSessionMap(undefined, env)).get(oc)
+    assert.equal(saved.lastMirroredMessageId, 'old')
+    nativeEvents = [...nativeEvents, { type: 'turn/end', data: { turn: 7 } }]
+    await worker.tick()
+    assert.deepEqual(appended, [['new-user', 'new-assistant', 'new-idle']])
+    saved = (await loadSessionMap(undefined, env)).get(oc)
+    assert.equal(saved.lastMirroredMessageId, 'new-idle')
+    worker.stop()
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})

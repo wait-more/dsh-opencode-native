@@ -42,7 +42,10 @@ function toolResultText(part) {
  * Translate chronological OpenCode v2 messages into DSH Session events.
  * Pure function: no DSH runtime or filesystem, suitable for unit tests.
  *
- * @returns {Array<[string, object, object?]>} [type, data, opts?]
+ * Event time (fourth tuple item) is the original OpenCode message timestamp;
+ * writers feed it to appendNativeEventAt so batched/replayed turns retain
+ * their real wall duration instead of all sharing the import-time clock.
+ * @returns {Array<[string, object, object?, number?]>} [type, data, opts?, time?]
  */
 export function translateOpenCodeMessages(messages, {
   provider = 'acp-opencode',
@@ -54,22 +57,29 @@ export function translateOpenCodeMessages(messages, {
   let open = false
   let stepHasAssistant = false
   let systemHeadInserted = false
+  let eventTime = 0
+  let idleAt = 0
+  let pendingStartAt = 0
   const id = () => randomUUID()
+  const timestamp = (value) => {
+    const ms = Number(value)
+    return Number.isFinite(ms) && ms > 0 ? ms : 0
+  }
 
   const closeStep = () => {
     if (!open) return
-    events.push(['step/end', { turn, step }])
+    events.push(['step/end', { turn, step }, undefined, eventTime || undefined])
     open = false
     stepHasAssistant = false
   }
   const closeTurn = () => {
     if (turn === 0 || (!open && events.at(-1)?.[0] === 'turn/end')) return
     closeStep()
-    if (events.at(-1)?.[0] !== 'turn/end') events.push(['turn/end', { turn, reason: 'completed' }])
+    if (events.at(-1)?.[0] !== 'turn/end') events.push(['turn/end', { turn, reason: 'completed' }, undefined, idleAt || eventTime || undefined])
   }
   const openStep = (nextStep) => {
     step = nextStep
-    events.push(['step/start', { turn, step }])
+    events.push(['step/start', { turn, step }, undefined, eventTime || undefined])
     open = true
     stepHasAssistant = false
     if (!systemHeadInserted) {
@@ -83,18 +93,21 @@ export function translateOpenCodeMessages(messages, {
           source: { kind: 'system-prompt', sections: [] },
           id: id(),
         },
-      }, { surfaceOp: 'append' }])
+      }, { surfaceOp: 'append' }, eventTime || undefined])
     }
   }
   const beginTurn = () => {
     turn += 1
-    events.push(['turn/start', { turn }])
+    events.push(['turn/start', { turn }, undefined, pendingStartAt || eventTime || undefined])
+    pendingStartAt = 0
+    idleAt = 0
     step = 0
     open = false
     stepHasAssistant = false
   }
   for (const message of messages || []) {
     if (!message || typeof message !== 'object') continue
+    eventTime = timestamp(message.time?.created) || timestamp(message.time?.completed) || Date.now()
     if (message.type === 'user') {
       const text = userText(message)
       if (!text) continue
@@ -106,10 +119,17 @@ export function translateOpenCodeMessages(messages, {
         content: [{ type: 'text', text }],
         source: { kind: 'user' },
         id: id(),
-      }, { surfaceOp: 'append' }])
+      }, { surfaceOp: 'append' }, eventTime || undefined])
       continue
     }
-    if (message.type === 'synthetic' || message.type === 'idle') continue
+    if (message.type === 'synthetic') {
+      if (turn === 0 || idleAt > 0) pendingStartAt = eventTime
+      continue
+    }
+    if (message.type === 'idle') {
+      idleAt = eventTime
+      continue
+    }
     if (message.type !== 'assistant') continue
     // One OpenCode model/tool step maps to one native DSH step. Its assistant
     // text/tool-call blocks are followed immediately by that step's tool
@@ -156,9 +176,9 @@ export function translateOpenCodeMessages(messages, {
         id: id(),
       },
       stream: [],
-    }, { surfaceOp: 'append' }])
+    }, { surfaceOp: 'append' }, timestamp(message.time?.completed) || eventTime || undefined])
     for (const tool of tools) {
-      events.push(['tool/call', { turn, step, callId: tool.callId, name: tool.name, arguments: tool.args }])
+      events.push(['tool/call', { turn, step, callId: tool.callId, name: tool.name, arguments: tool.args }, undefined, eventTime || undefined])
       events.push(['tool/result', {
         turn,
         step,
@@ -170,12 +190,34 @@ export function translateOpenCodeMessages(messages, {
           content: [{ type: 'text', text: tool.text || `(${tool.status})` }],
           ...(tool.status === 'error' ? { isError: true } : {}),
         },
-      }, { surfaceOp: 'append' }])
+      }, { surfaceOp: 'append' }, timestamp(message.time?.completed) || eventTime || undefined])
     }
     stepHasAssistant = true
   }
   if (turn !== 0) closeTurn()
   return events
+}
+
+/**
+ * DSH stamps each appended event with Date.now() synchronously. Temporarily
+ * pin that clock for one append so replayed/mirrored batches keep the source
+ * timestamps (DSH's turn-duration UI subtracts turn.end.time - turn.start.time).
+ */
+export function appendNativeEventAt(session, type, data, opts, time) {
+  const ms = Number(time)
+  if (!Number.isFinite(ms) || ms <= 0) {
+    if (opts === undefined) session.append(type, data)
+    else session.append(type, data, opts)
+    return
+  }
+  const original = Date.now
+  Date.now = () => ms
+  try {
+    if (opts === undefined) session.append(type, data)
+    else session.append(type, data, opts)
+  } finally {
+    Date.now = original
+  }
 }
 
 /**
@@ -212,9 +254,8 @@ export async function materializeNativeSession(ctx, {
     // Let the persistence listener attach its live writer before events flow.
     await new Promise((resolve) => setTimeout(resolve, 300))
     if (descriptor && typeof descriptor === 'object') session.append('subagent/descriptor', descriptor)
-    for (const [type, payload, opts] of events) {
-      if (opts === undefined) session.append(type, payload)
-      else session.append(type, payload, opts)
+    for (const [type, payload, opts, time] of events) {
+      appendNativeEventAt(session, type, payload, opts, time)
     }
     if (model && model.provider && model.model) {
       session.append('model/selection', {

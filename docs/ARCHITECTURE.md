@@ -123,17 +123,19 @@ cwd、ACP record 保存成功后清理意图并让现有连接载入同一个 Op
 
 - 只在完整回合边界消费；外部长回合开始即创建原生 DSH turn，并按步骤实时追加；
 - 模型/工具映射为独立 assistant step；后台任务不再写入文字提示 step，而由原生
-  `native-jobs.js` 桥接到 DSH `ctx.jobs`：任务归属目标 DSH Session，输出来自
+  `native-jobs.js` 桥接到 DSH `ctx.jobs`：登记为 **unowned job**，标签为 `[会话标题] 命令`，
+  这样 DSH `tool-jobs` 不会向 owner Agent 投递完成通知而与 OpenCode synthetic 唤醒撞车；
+  代价是任务面板全局可见（所有会话都能看到全部 OpenCode 后台任务），输出来自
   OpenCode `/api/shell/{id}/output` 游标分页，状态/退出码来自 `/api/shell/{id}`；
   仅用户点击 DSH 停止时转发 OpenCode `DELETE /api/shell/{id}`，DSH teardown 只解除镜像
   不杀 OpenCode 进程。synthetic 仍作为完成唤醒信号，用来开启续写 turn。
-- 后台 `subagent` tool part（`metadata.status: "running"`、`metadata.sessionID`）记录为
-  运行提示并优先物化其子会话；父会话的 `synthetic` 完成消息显示对应子 agent 的完成/
-  状态更新提示，现有自动唤醒续写继续走同一镜像循环；
+- 后台 `subagent` tool part（`metadata.status: "running"`、`metadata.sessionID`）用于
+  优先物化其子会话；不再写运行/完成文字提示，自动唤醒续写走同一镜像循环；
 - 映射中 `kind: "subagent"` 的子会话与根会话复用同一游标轮询与避让规则，实时追加其
   独立原生日志；只镜像，不接受 DSH 向子会话发送新消息；
 - 外部消息在 DSH Agent 空闲时通过原生 Session API 写入并发布，DSH 发起的回合计入
-  跳过集合；网络等待后写前再次检查 Agent 状态，避免并发写碰撞；
+  跳过集合；网络等待后写前再次检查 Agent 状态，并在任何 `append`/openTurn 之前检查
+  原生 Session 快照是否已有未闭合 turn（DSH Agent 或导入持有），有则让路，避免并发写碰撞；
 - 没有活跃 Agent 的冷会话使用短生命周期写句柄，结束后释放并恢复列表行。
 
 ### 4. 会话生命周期

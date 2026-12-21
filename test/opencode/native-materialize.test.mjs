@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { translateOpenCodeMessages } from '../../src/opencode/native-materialize.js'
+import { appendNativeEventAt, translateOpenCodeMessages } from '../../src/opencode/native-materialize.js'
 
 const valid = (events) => {
   const firstSurface = events.findIndex(([, data, opts]) => opts && opts.surfaceOp === 'append')
@@ -99,4 +99,26 @@ test('textless error assistant is preserved as visible assistant error text', ()
   assert.match(text, /\/connect/)
   assert.equal(events.at(-1)[0], 'turn/end')
   assert.equal(events.at(-1)[1].turn, 1)
+})
+
+test('batched replay keeps OpenCode timestamps so DSH turn duration reflects real elapsed time', () => {
+  const events = translateOpenCodeMessages([
+    { id: 'u', type: 'user', time: { created: 10_000 }, text: '生成片子' },
+    { id: 'a', type: 'assistant', finish: 'stop', time: { created: 11_000, completed: 55_000 }, content: [{ type: 'text', text: '完成' }] },
+    { id: 'i', type: 'idle', outcome: 'succeeded', time: { created: 56_000 } },
+  ])
+  const start = events.find(([type]) => type === 'turn/start')
+  const end = events.find(([type]) => type === 'turn/end')
+  assert.equal(start[3], 10_000)
+  assert.equal(end[3], 56_000)
+  assert.ok(end[3] - start[3] > 1000)
+
+  const appended = []
+  const session = { append(...args) { appended.push({ type: args[0], time: Date.now() }) } }
+  for (const [type, data, opts, time] of events) appendNativeEventAt(session, type, data, opts, time)
+  const persistedStart = appended.find((event) => event.type === 'turn/start')
+  const persistedEnd = appended.find((event) => event.type === 'turn/end')
+  assert.equal(persistedStart.time, 10_000)
+  assert.equal(persistedEnd.time, 56_000)
+  assert.ok(Date.now() > 1_000_000_000_000, 'global clock is restored after synchronous timed appends')
 })

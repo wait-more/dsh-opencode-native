@@ -30,13 +30,16 @@ export function parseSseBlock(block) {
  * Connect to `/api/event` and yield parsed events. The stream is volatile by
  * OpenCode contract, so callers reconcile after open/reconnect as well.
  */
-export async function* streamOpenCodeEvents({ types = ['session.created', 'session.deleted'], signal, fetchImpl = globalThis.fetch, readService = readOpenCodeService } = {}) {
+export async function* streamOpenCodeEvents({ types = ['session.created', 'session.deleted'], signal, fetchImpl = globalThis.fetch, readService = readOpenCodeService, onReady = null } = {}) {
   const service = await readService()
   const base = service.url.replace(/\/+$/, '')
   const auth = 'Basic ' + Buffer.from('opencode:' + service.password).toString('base64')
-  const query = encodeURIComponent(types.join(','))
-  const response = await fetchImpl(`${base}/api/event?types=${query}`, { headers: { Authorization: auth, Accept: 'text/event-stream' }, signal })
+  // OpenCode 2.6.6 rejects comma-separated multi-type queries with HTTP 400.
+  // Subscribe to the unfiltered stream and filter locally.
+  const wanted = Array.isArray(types) ? new Set(types) : null
+  const response = await fetchImpl(`${base}/api/event`, { headers: { Authorization: auth, Accept: 'text/event-stream' }, signal })
   if (!response.ok || !response.body) throw new Error(`OpenCode event stream failed: HTTP ${response.status}`)
+  try { onReady?.() } catch { /* observer */ }
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
@@ -51,7 +54,7 @@ export async function* streamOpenCodeEvents({ types = ['session.created', 'sessi
         const block = buffer.slice(0, separator.index)
         buffer = buffer.slice(separator.index + separator[0].length)
         const event = parseSseBlock(block)
-        if (event) yield event
+        if (event && (wanted === null || wanted.has(event.type))) yield event
       }
     }
   } finally {

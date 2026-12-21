@@ -22,6 +22,7 @@ import { homedir } from 'node:os';
 import { openAcpChatSession } from './acp-client.js';
 import { notifyAcpTurnStarted, notifyAcpTurnSettled } from '../mirror-events.js';
 import { runOpenCodeOriginalTurn } from '../opencode/execution.js';
+import { traceImport } from '../opencode/trace.js';
 import { bindNewOpenCodeSession } from '../opencode/new-session.js';
 
 const CONTEXT_WINDOW = 200_000;
@@ -786,6 +787,7 @@ class AcpChatConnection {
         const record = this.manager.readSessionRecord?.(this.sessionId) ?? null;
         const ocSessionId = record?.acpSessionId || this.session?.sessionId;
         if (typeof ocSessionId === 'string' && ocSessionId.startsWith('ses_')) {
+          traceImport(process.env, 'chat.runOC.begin', { sessionId: this.sessionId, ocSessionId, model: requested });
           const result = await runOpenCodeOriginalTurn({
             ocSessionId,
             promptText,
@@ -793,6 +795,7 @@ class AcpChatConnection {
             signal,
             sink: this.sink,
           });
+          traceImport(process.env, 'chat.runOC.end', { sessionId: this.sessionId, outcome: result?.outcome?.stopReason, cursor: result?.lastMessageId });
           settledOpenCodeCursorId = typeof result.lastMessageId === 'string' ? result.lastMessageId : null;
           this.hasPrompted = true;
           return { outcome: result.outcome, note };
@@ -1179,6 +1182,7 @@ export function createAcpChatProvider({
       return;
     }
     const sessionId = text(options.sessionId) || `acp-ephemeral-${Date.now().toString(36)}`;
+    traceImport(process.env, 'chat.stream.start', { provider, sessionId, model: options.model, purpose: options.purpose || '' });
     let connection;
     try {
       if (agent.id === 'opencode') {
@@ -1197,6 +1201,7 @@ export function createAcpChatProvider({
         });
       }
       connection = await ensureConnection(agent, sessionId);
+      traceImport(process.env, 'chat.stream.connected', { sessionId });
     } catch (error) {
       yield {
         type: 'finish',
@@ -1324,7 +1329,9 @@ export function createAcpChatProvider({
 
     void (async () => {
       try {
+        traceImport(process.env, 'chat.run.begin', { sessionId });
         const { outcome, note } = await connection.run(plan.text, options.model, options.signal, sink);
+        traceImport(process.env, 'chat.run.resolved', { sessionId, stopReason: outcome?.stopReason });
         if (outcome.cancelled === true || outcome.stopReason === 'cancelled' || options.signal?.aborted) {
           finish(abortedFinish(), note ?? null);
           return;
@@ -1351,6 +1358,7 @@ export function createAcpChatProvider({
             break;
         }
       } catch (error) {
+        traceImport(process.env, 'chat.run.error', { sessionId, error: error instanceof Error ? error.message : String(error) });
         finish(
           options.signal?.aborted
             ? abortedFinish()

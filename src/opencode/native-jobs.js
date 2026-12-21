@@ -3,18 +3,16 @@
 import { traceImport } from './trace.js'
 
 /**
- * Read-only bridge: OpenCode remains the process owner. A DSH Agent is kept
- * alive only so the native jobs UI can address the job's owner session; a
- * teardown never deletes the OpenCode shell. Only the explicit UI kill reason
- * (`cancelled by the user`) forwards DELETE to OpenCode.
+ * Read-only bridge: OpenCode remains the process owner. Jobs are registered
+ * unowned so DSH tool-jobs never mails completion notices to (and wakes) the
+ * mirrored DSH Agent; OpenCode's own synthetic wake is the single completion
+ * path. Only the explicit UI kill reason forwards DELETE to OpenCode.
  */
-export function createNativeShellJobBridge({ ctx, client, env = process.env, logger = console, pollIntervalMs = 1000, releaseSession = null } = {}) {
+export function createNativeShellJobBridge({ ctx, client, env = process.env, logger = console, pollIntervalMs = 1000 } = {}) {
   const service = (name) => {
     try { return typeof ctx?.get === 'function' ? ctx.get(name) : undefined } catch { return undefined }
   }
   const jobs = service('jobs') ?? ctx?.jobs ?? null
-  const agents = service('agents') ?? ctx?.agents ?? null
-  const sessions = service('sessions') ?? ctx?.sessions ?? null
   const loadMap = async () => {
     const { loadSessionMap } = await import('./session-map.js')
     return loadSessionMap(undefined, env)
@@ -27,47 +25,12 @@ export function createNativeShellJobBridge({ ctx, client, env = process.env, log
   const entries = new Map()
   const registering = new Set()
   const cooldown = new Map()
-  const leases = new Map()
-
-  async function acquireAgent(dshSessionId) {
-    const existingLease = leases.get(dshSessionId)
-    if (existingLease) { existingLease.count += 1; return }
-    const existing = agents.get?.(dshSessionId)
-    if (existing) { leases.set(dshSessionId, { handle: null, count: 1 }); return }
-    let handle
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      try {
-        handle = await agents.resume({ resumeSessionId: dshSessionId })
-        break
-      } catch (error) {
-        const busy = /already owned by an active write handle/i.test(error instanceof Error ? error.message : String(error))
-        if (!busy || typeof releaseSession !== 'function' || attempt === 2) throw error
-        const released = await releaseSession(dshSessionId)
-        if (!released) throw error
-        await new Promise((resolve) => setTimeout(resolve, 350))
-      }
-    }
-    leases.set(dshSessionId, { handle, count: 1 })
-  }
-
-  async function releaseAgent(dshSessionId) {
-    const lease = leases.get(dshSessionId)
-    if (!lease) return
-    lease.count -= 1
-    if (lease.count > 0) return
-    leases.delete(dshSessionId)
-    if (lease.handle && typeof lease.handle.dispose === 'function') {
-      try { await lease.handle.dispose() } catch (error) { logger.warn?.(`[opencode-native] native job agent release: ${error instanceof Error ? error.message : String(error)}`) }
-    }
-  }
-
   function settleEntry(entry, outcome, { teardown = false } = {}) {
     if (!entry || entry.settled) return
     entry.settled = true
     entries.delete(entry.shellId)
     try { entry.resolveDone(outcome) } catch { /* already settled */ }
     if (entry.jobId) cooldown.set(entry.shellId, Date.now() + (teardown ? 5000 : 3000))
-    void releaseAgent(entry.dshSessionId).catch(() => {})
   }
 
   async function cancelOpenCode(entry) {
@@ -101,12 +64,10 @@ export function createNativeShellJobBridge({ ctx, client, env = process.env, log
     const shellId = typeof info.shellID === 'string' ? info.shellID : (typeof info.id === 'string' ? info.id : '')
     if (!shellId || entries.has(shellId) || registering.has(shellId) || (cooldown.get(shellId) || 0) > Date.now()) return
     registering.add(shellId)
-    let acquired = false
     try {
-      await acquireAgent(mapping.dshSessionId)
-      acquired = true
-      if (disposed) { await releaseAgent(mapping.dshSessionId); acquired = false; return }
+      if (disposed) return
       const command = typeof info.command === 'string' && info.command.length > 0 ? info.command : (typeof info.title === 'string' ? info.title : shellId)
+      const label = typeof mapping.title === 'string' && mapping.title.length > 0 ? `[${mapping.title}] ${command}` : command
       let resolveDone
       const done = new Promise((resolve) => { resolveDone = resolve })
       const entry = {
@@ -117,7 +78,7 @@ export function createNativeShellJobBridge({ ctx, client, env = process.env, log
       entries.set(shellId, entry)
       try {
         entry.jobId = jobs.start({
-          kind: 'shell', label: command, owner: mapping.dshSessionId,
+          kind: 'shell', label,
           run(handle) {
             entry.handle = handle
             return {
@@ -132,19 +93,16 @@ export function createNativeShellJobBridge({ ctx, client, env = process.env, log
       } catch (error) {
         entries.delete(shellId)
         settledTrue(entry)
-        await releaseAgent(mapping.dshSessionId)
-        acquired = false
         throw error
       }
-      logger.info?.(`[opencode-native] native DSH job ${entry.jobId} mirrors OpenCode shell ${shellId} (${mapping.dshSessionId})`)
-      traceImport(env, 'jobs.register.done', { shellId, jobId: entry.jobId, owner: mapping.dshSessionId, label: command.slice(0, 120) })
+      logger.info?.(`[opencode-native] native DSH job ${entry.jobId} mirrors OpenCode shell ${shellId} (${mapping.title || mapping.dshSessionId})`)
+      traceImport(env, 'jobs.register.done', { shellId, jobId: entry.jobId, owner: null, dshSessionId: mapping.dshSessionId, label: label.slice(0, 120) })
     } catch (error) {
       cooldown.set(shellId, Date.now() + 5000)
       logger.warn?.(`[opencode-native] native job attach ${shellId} deferred: ${error instanceof Error ? error.message : String(error)}`)
       traceImport(env, 'jobs.register.error', { shellId, error: error instanceof Error ? error.message : String(error) })
     } finally {
       registering.delete(shellId)
-      if (acquired && !entries.has(shellId)) void releaseAgent(mapping.dshSessionId).catch(() => {})
     }
   }
 
@@ -154,7 +112,7 @@ export function createNativeShellJobBridge({ ctx, client, env = process.env, log
   }
 
   async function tick() {
-    if (ticking || disposed || !jobs || !agents || typeof jobs.start !== 'function') return
+    if (ticking || disposed || !jobs || typeof jobs.start !== 'function') return
     ticking = true
     try {
       const map = await loadMap()
@@ -218,9 +176,9 @@ export function createNativeShellJobBridge({ ctx, client, env = process.env, log
 
   function start() {
     if (disposed || timer !== null) return
-    if (!jobs || !agents || typeof jobs.start !== 'function' || typeof jobs.attachController !== 'function') {
+    if (!jobs || typeof jobs.start !== 'function' || typeof jobs.attachController !== 'function') {
       logger.warn?.('[opencode-native] native jobs unavailable; background shells will not be mirrored')
-      traceImport(env, 'jobs.start.unavailable', { jobs: Boolean(jobs), agents: Boolean(agents), start: typeof jobs?.start, attach: typeof jobs?.attachController })
+      traceImport(env, 'jobs.start.unavailable', { jobs: Boolean(jobs), start: typeof jobs?.start, attach: typeof jobs?.attachController })
       return
     }
     try { detachController = jobs.attachController('opencode-native'); traceImport(env, 'jobs.start.attached', { controller: Boolean(detachController) }) } catch (error) { logger.warn?.(`[opencode-native] native job controller: ${error instanceof Error ? error.message : String(error)}`); traceImport(env, 'jobs.start.attach-error', { error: error instanceof Error ? error.message : String(error) }) }

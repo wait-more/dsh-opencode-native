@@ -5,7 +5,7 @@ import { appendFileSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { dataDir, loadSessionMap, saveSessionMap } from './session-map.js'
 import { advanceCursor, canMirrorExternally, newMessagesAfterCursor } from './mirror.js'
-import { translateOpenCodeMessages } from './native-materialize.js'
+import { appendNativeEventAt, translateOpenCodeMessages } from './native-materialize.js'
 import { subscribeAcpTurns } from '../mirror-events.js'
 import { backgroundCompletionHint, backgroundJobIdOf, runningBackgroundJobsFromMessage } from './background.js'
 import { streamOpenCodeEvents } from './events.js'
@@ -14,6 +14,7 @@ import { bootstrapOpenCodeNative } from './bootstrap.js'
 import { isClaimedNewSession } from './new-session.js'
 import { appendSubagentCatalogEntries, importOpenCodeSubagent } from './subagents.js'
 import { withSessionMapLock } from './map-lock.js'
+import { traceImport } from './trace.js'
 
 const TURN_TYPES = new Set(['turn/start', 'turn/end', 'step/start', 'step/end', 'system/message', 'assistant/message', 'tool/call', 'tool/result'])
 
@@ -26,16 +27,15 @@ export async function appendExternalMessages(ctx, dshSessionId, messages, { prov
     const maxTurn = maxTurnOf(session)
     let appended = 0
     const translated = translateOpenCodeMessages(messages, { provider })
-    for (const [type, payload, opts] of translated) {
+    for (const [type, payload, opts, time] of translated) {
       // Incremental external content never adds another protected system head.
       if (type === 'system/message') continue
       let data = payload
       if (TURN_TYPES.has(type) && data && typeof data.turn === 'number') data = { ...data, turn: Math.max(1, maxTurn) + data.turn }
-      if (opts === undefined) session.append(type, data)
-      else session.append(type, data, opts)
+      appendNativeEventAt(session, type, data, opts, time)
       appended += 1
     }
-    await ctx.sessions.flush(session)
+    await flushNativeWrite(ctx, session)
     return appended
   })
 }
@@ -48,25 +48,40 @@ function maxTurnOf(session) {
 }
 
 async function withWritableNativeSession(ctx, dshSessionId, work, keep = null) {
-  let session = ctx.sessions.get(dshSessionId) || null
-  let detach = null
-  let opened = false
-  if (!session && keep && keep.has(dshSessionId)) session = keep.get(dshSessionId).session
-  if (!session) {
-    const data = await ctx.sessionData.open(dshSessionId, { mode: 'write' })
-    session = ctx.sessions.prepare(data, { mode: 'restore' })
-    await data.flush()
-    detach = ctx.sessions.enter(session)
-    ctx.sessions.announce(session)
-    await sleep(250)
-    opened = true
-    if (keep) keep.set(dshSessionId, { session, detach })
-  }
+  const live = ctx.sessions.get(dshSessionId) || (keep && keep.has(dshSessionId) ? keep.get(dshSessionId).session : null)
+  if (live) return await work(live)
+  // Cold mirrored Session: append the already-validated translated events
+  // directly to persisted SessionData and flush/close. It never enters the
+  // SessionStore, so DSH's controller never considers it occupied and the
+  // client never receives transient session/created + session/disposed rows.
+  const data = await ctx.sessionData.open(dshSessionId, { mode: 'write' })
+  let completed = false
   try {
-    return await work(session)
+    const existing = typeof data.snapshotEvents === 'function' ? data.snapshotEvents() : []
+    let nextSeq = existing.reduce((max, event) => event && Number.isFinite(Number(event.seq)) ? Math.max(max, Number(event.seq)) : max, -1) + 1
+    const offline = {
+      id: dshSessionId,
+      header: data.header,
+      snapshotEvents: () => data.snapshotEvents(),
+      append(type, payload, opts) {
+        const event = { type, seq: nextSeq++, time: Date.now(), data: payload, ...(opts && typeof opts === 'object' ? opts : {}) }
+        data.append([event])
+      },
+      __bridgeFlush: () => data.flush(),
+    }
+    const result = await work(offline)
+    await data.flush()
+    completed = true
+    return result
   } finally {
-    if (opened && detach && !(keep && keep.has(dshSessionId))) detach()
+    try { await data.close() } catch { /* release handle; completed work wins */ }
+    if (!completed) { /* unflushed staged events are discarded with the handle */ }
   }
+}
+
+async function flushNativeWrite(ctx, session) {
+  if (typeof session?.__bridgeFlush === 'function') return session.__bridgeFlush()
+  return ctx.sessions.flush(session)
 }
 
 function releaseLiveSession(dshSessionId, keep) {
@@ -108,23 +123,22 @@ export async function appendExternalTurnStart(ctx, dshSessionId, userMessage, { 
       // tasks are represented by the native jobs panel, not text hints.
       const hint = backgroundCompletionHint(userMessage)
       if (!hint) return null
-      session.append('turn/start', { turn })
-      await ctx.sessions.flush(session)
+      appendNativeEventAt(session, 'turn/start', { turn }, undefined, userMessage.time?.created)
+      await flushNativeWrite(ctx, session)
       return turn
     }
     const translated = translateOpenCodeMessages([userMessage, { type: 'idle', time: { created: Date.now() } }], { provider })
     const allowed = new Set(['turn/start', 'step/start', 'user/message'])
     let wroteUser = false
-    for (const [type, payload, opts] of translated) {
+    for (const [type, payload, opts, time] of translated) {
       if (!allowed.has(type)) continue
       let data = payload
       if (data && typeof data.turn === 'number') data = { ...data, turn }
-      if (opts === undefined) session.append(type, data)
-      else session.append(type, data, opts)
+      appendNativeEventAt(session, type, data, opts, time)
       if (type === 'user/message') wroteUser = true
     }
     if (!wroteUser) return null
-    await ctx.sessions.flush(session)
+    await flushNativeWrite(ctx, session)
     return turn
   }, liveSessions)
 }
@@ -136,15 +150,14 @@ export async function appendExternalTurnFinish(ctx, dshSessionId, turnMessages, 
     const translated = translateOpenCodeMessages(turnMessages, { provider })
     const skip = new Set(['system/message', 'turn/start', 'step/start', 'user/message'])
     let appended = 0
-    for (const [type, payload, opts] of translated) {
+    for (const [type, payload, opts, time] of translated) {
       if (skip.has(type)) continue
       let data = payload
       if (TURN_TYPES.has(type) && data && typeof data.turn === 'number') data = { ...data, turn }
-      if (opts === undefined) session.append(type, data)
-      else session.append(type, data, opts)
+      appendNativeEventAt(session, type, data, opts, time)
       appended += 1
     }
-    await ctx.sessions.flush(session)
+    await flushNativeWrite(ctx, session)
     return appended
   })
 }
@@ -155,23 +168,24 @@ export async function appendExternalStep(ctx, dshSessionId, assistantMessage, { 
   const finish = typeof assistantMessage.finish === 'string' ? assistantMessage.finish : ''
   const isFinal = finish.length > 0 && finish !== 'tool-calls'
   return withWritableNativeSession(ctx, dshSessionId, async (session) => {
-    if (!stepOpen) session.append('step/start', { turn, step })
+    const stepStartedAt = assistantMessage.time?.created
+    if (!stepOpen) appendNativeEventAt(session, 'step/start', { turn, step }, undefined, stepStartedAt)
     const translated = translateOpenCodeMessages([assistantMessage], { provider })
     const keep = new Set(['assistant/message', 'tool/call', 'tool/result'])
     let wrote = false
-    for (const [type, payload, opts] of translated) {
+    for (const [type, payload, opts, time] of translated) {
       if (!keep.has(type)) continue
       let data = payload
       if (data && typeof data.turn === 'number') data = { ...data, turn, step }
       else if (data && typeof data === 'object' && type === 'assistant/message') data = { ...data, turn, step }
-      if (opts === undefined) session.append(type, data)
-      else session.append(type, data, opts)
+      appendNativeEventAt(session, type, data, opts, time)
       wrote = true
     }
     if (!wrote) return false
-    session.append('step/end', { turn, step })
-    if (isFinal) session.append('turn/end', { turn, reason: 'completed' })
-    await ctx.sessions.flush(session)
+    const finishedAt = assistantMessage.time?.completed || assistantMessage.time?.created
+    appendNativeEventAt(session, 'step/end', { turn, step }, undefined, finishedAt)
+    if (isFinal) appendNativeEventAt(session, 'turn/end', { turn, reason: 'completed' }, undefined, finishedAt)
+    await flushNativeWrite(ctx, session)
     return isFinal
   }, liveSessions)
 }
@@ -184,7 +198,7 @@ export async function closeExternalOpenTurn(ctx, dshSessionId, { turn, step, ste
       session.append('step/end', { turn, step })
     }
     session.append('turn/end', { turn, reason: 'completed' })
-    await ctx.sessions.flush(session)
+    await flushNativeWrite(ctx, session)
     return 1
   }, liveSessions)
 }
@@ -210,6 +224,7 @@ export function createMirrorWorker({
 }) {
   let timer = null
   let running = false
+  const idleWaiters = []
   let disposed = false
   let eventAbort = null
   let reconcileRequested = true
@@ -345,6 +360,22 @@ export function createMirrorWorker({
     return true
   }
 
+  /** True when the live native Session currently has an unfinished turn (DSH Agent/hydrator/import). */
+  function nativeSessionHasOpenTurn(dshSessionId) {
+    let session = null
+    try { session = ctx?.sessions?.get?.(dshSessionId) ?? null } catch { session = null }
+    if (!session) return false
+    let events
+    try { events = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : [] } catch { return false }
+    let open = false
+    for (const event of events) {
+      if (!event) continue
+      if (event.type === 'turn/start') open = true
+      else if (event.type === 'turn/end') open = false
+    }
+    return open
+  }
+
   async function flushPendingSubagentCatalogs(map) {
     const groups = new Map()
     for (const [childOcId, mapping] of map) {
@@ -455,9 +486,11 @@ export function createMirrorWorker({
   async function tick() {
     if (running || disposed) return
     running = true
+    traceImport(env, 'mirror.tick.begin', {})
     try {
       await withSessionMapLock(async () => {
       let map = await loadSessionMap(mapFile, env)
+      traceImport(env, 'mirror.lock.acquired', { size: map.size })
       let dirty = false
       pollRound += 1
       if (typeof client.listSessions === 'function' && (childDiscoveryRequested || Date.now() - lastChildDiscovery >= childDiscoveryIntervalMs)) {
@@ -591,7 +624,7 @@ export function createMirrorWorker({
           if (Number.isInteger(mapping.mirrorOpenTurn)) {
             const fresh = newMessagesAfterCursor(recent, mapping.lastMirroredMessageId)
             if (fresh === null) {
-              await closeOpenTurn(ctx, dshId, { turn: mapping.mirrorOpenTurn, step: mapping.mirrorOpenStep, stepOpen: mapping.mirrorStepOpen === true, liveSessions })
+                await closeOpenTurn(ctx, dshId, { turn: mapping.mirrorOpenTurn, step: mapping.mirrorOpenStep, stepOpen: mapping.mirrorStepOpen === true, liveSessions })
               if (releaseLiveSession(dshId, liveSessions)) await republishNativeRow(ctx, dshId, logger)
               if (recent[0] && recent[0].id) {
                 mapping.lastMirroredMessageId = recent[0].id
@@ -619,7 +652,7 @@ export function createMirrorWorker({
                 }
                 mapping.mirrorBackgroundJobs = [...backgroundJobs]
                 dirty = true
-                const isFinal = await appendStep(ctx, dshId, message, { turn: mapping.mirrorOpenTurn, step: openStep, stepOpen, provider: 'acp-opencode', liveSessions, pendingBackgroundIds: [...backgroundJobs] })
+            const isFinal = await appendStep(ctx, dshId, message, { turn: mapping.mirrorOpenTurn, step: openStep, stepOpen, provider: 'acp-opencode', liveSessions, pendingBackgroundIds: [...backgroundJobs] })
                 seen.add(message.id)
                 mapping.mirrorOpenSeen = [...seen]
                 dirty = true
@@ -640,7 +673,7 @@ export function createMirrorWorker({
                 mapping.mirrorStepOpen = false
                 logger.info?.(`[opencode-native] live mirrored tool step -> turn ${mapping.mirrorOpenTurn} step ${openStep - 1} ${ocId} -> ${dshId}`)
               } else if (message.type === 'idle') {
-                await closeOpenTurn(ctx, dshId, { turn: mapping.mirrorOpenTurn, step: openStep, stepOpen, liveSessions, pendingBackgroundIds: [...backgroundJobs] })
+            await closeOpenTurn(ctx, dshId, { turn: mapping.mirrorOpenTurn, step: openStep, stepOpen, liveSessions, pendingBackgroundIds: [...backgroundJobs] })
                 if (releaseLiveSession(dshId, liveSessions)) await republishNativeRow(ctx, dshId, logger)
                 mapping.lastMirroredMessageId = message.id
                 mapping.lastMirroredAt = message.time && Number.isFinite(message.time.created) ? message.time.created : Date.now()
@@ -653,6 +686,16 @@ export function createMirrorWorker({
                 break
               }
             }
+            continue
+          }
+          // A DSH-originated turn (user input on desktop/mobile) or a live
+          // history import may already have opened its native turn before
+          // acpActive/agentPhase reflects it. Never append a second turn or
+          // turn/start under an open native turn — both the completed-message
+          // append path and the streaming openTurn path must yield; later ticks
+          // retry after the native turn closes.
+          if (nativeSessionHasOpenTurn(dshId)) {
+            traceImport(env, 'mirror.yield-open-turn', { ocId, dshId })
             continue
           }
           let result = advanceCursor(recent, mapping.lastMirroredMessageId)
@@ -718,11 +761,16 @@ export function createMirrorWorker({
       }
       if (dirty && !disposed) {
         await saveSessionMap(map, mapFile, env)
+        traceImport(env, 'mirror.saved', { size: map.size })
         dirty = false
       }
       kickChildImports(map)
       })
-    } finally { running = false }
+    } finally {
+      running = false
+      traceImport(env, 'mirror.tick.end', {})
+      for (const resolve of idleWaiters.splice(0)) resolve()
+    }
   }
 
   return {
@@ -752,6 +800,10 @@ export function createMirrorWorker({
       for (const entry of activeChildImports.values()) {
         try { entry.controller.abort() } catch { /* ignore */ }
       }
+    },
+    async stopAndWait() {
+      this.stop()
+      if (running) await new Promise((resolve) => idleWaiters.push(resolve))
     },
   }
 }
