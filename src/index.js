@@ -38,7 +38,8 @@ import { withSessionMapLock } from './opencode/map-lock.js';
 import { resolveImportConcurrency } from './opencode/concurrency.js';
 import { createFormService, FormServiceError } from './opencode/forms.js';
 import { createNativeQuestionBridge } from './opencode/native-questions.js';
-import { createNativeShellJobBridge } from './opencode/native-jobs.js';
+import { createScopedShellObserver } from './opencode/scoped-shells.js';
+import { traceImport } from './opencode/trace.js';
 
 const PREFIX = '/acp-agents';
 const BODY_LIMIT = 1024 * 1024;
@@ -215,11 +216,35 @@ function streamWorkspaceEvents(ctx, request, response, manager, url) {
 
 export const inject = ['webServer', 'tools', 'subagents', 'subprocess', 'sessionData', 'sessions', 'sessionTitle'];
 
+async function cleanupLegacyUnownedShellJobs(ctx, logger) {
+  const jobs = typeof ctx?.get === 'function' ? ctx.get('jobs') : null;
+  traceImport(process.env, 'jobs.legacy-cleanup.enter', { hasJobs: Boolean(jobs), list: typeof jobs?.list, remove: typeof jobs?.remove });
+  if (!jobs || typeof jobs.list !== 'function' || typeof jobs.remove !== 'function') return 0;
+  let map
+  try { map = await loadSessionMap(undefined, process.env) } catch { return 0 }
+  const titles = new Set([...map.values()].map((mapping) => mapping?.title).filter((title) => typeof title === 'string' && title.length > 0));
+  let removed = 0;
+  let unownedShells = 0;
+  let matched = 0;
+  for (const job of jobs.list() || []) {
+    if (!job || job.owner !== undefined || job.kind !== 'shell') continue;
+    unownedShells += 1;
+    if (job.status === 'running' || job.status === 'stopping') continue;
+    const label = String(job.label || '');
+    if (![...titles].some((title) => label.startsWith(`[${title}] `))) continue;
+    matched += 1;
+    try { jobs.remove(job.id); removed += 1 } catch { /* already removed or foreign */ }
+  }
+  traceImport(process.env, 'jobs.legacy-cleanup', { unownedShells, matched, removed, jobs: Boolean(jobs) });
+  if (removed > 0) logger?.info?.(`[opencode-native] removed ${removed} legacy unowned background job row(s)`);
+  return removed;
+}
+
 export function apply(ctx) {
   const manager = createAcpManager(ctx);
   let mirrorWorker = null;
   let formService = null;
-  let nativeShellJobs = null;
+  let scopedShellJobs = null;
   let sessionListTimer = null;
   let sessionListPublishing = false;
   const nativeQuestionBridge = createNativeQuestionBridge({ ctx, logger: ctx.logger ?? console });
@@ -274,8 +299,9 @@ export function apply(ctx) {
     mirrorWorker.start();
     formService = createFormService({ client, env: process.env, logger: ctx.logger ?? console, nativeBridge: nativeQuestionBridge });
     formService.start();
-    nativeShellJobs = createNativeShellJobBridge({ ctx, client, env: process.env, logger: ctx.logger ?? console });
-    nativeShellJobs.start();
+    scopedShellJobs = createScopedShellObserver({ ctx, client, env: process.env, logger: ctx.logger ?? console });
+    scopedShellJobs.start();
+    void cleanupLegacyUnownedShellJobs(ctx, ctx.logger ?? console);
     startSessionListRepublisher();
       return null;
     }
@@ -314,8 +340,9 @@ export function apply(ctx) {
     mirrorWorker.start();
     formService = createFormService({ client, env: process.env, logger: ctx.logger ?? console, nativeBridge: nativeQuestionBridge });
     formService.start();
-    nativeShellJobs = createNativeShellJobBridge({ ctx, client, env: process.env, logger: ctx.logger ?? console });
-    nativeShellJobs.start();
+    scopedShellJobs = createScopedShellObserver({ ctx, client, env: process.env, logger: ctx.logger ?? console });
+    scopedShellJobs.start();
+    void cleanupLegacyUnownedShellJobs(ctx, ctx.logger ?? console);
     startSessionListRepublisher();
   })().catch((error) => {
     if (unloading) return null;
@@ -360,6 +387,51 @@ export function apply(ctx) {
         respond(request, response, 200, { ok: true, sessionIds, pending, failed });
       } catch {
         respond(request, response, 500, { ok: false, error: 'session-map-unavailable' });
+      }
+    },
+  });
+
+  const disposeJobsRoute = ctx.webServer.register({
+    kind: 'exact',
+    path: '/plugin/dsh-opencode-native/jobs',
+    async handler(request, response) {
+      if ((request.method || 'GET') !== 'GET') {
+        respond(request, response, 405, { ok: false, error: 'method-not-allowed' });
+        return;
+      }
+      const url = new URL(request.url || '/', 'http://dsh.invalid');
+      const sessionId = url.searchParams.get('sessionId') || '';
+      if (!sessionId) {
+        respond(request, response, 400, { ok: false, error: 'session-required' });
+        return;
+      }
+      const jobs = scopedShellJobs?.list?.().filter((job) => job.dshSessionId === sessionId) || [];
+      respond(request, response, 200, { ok: true, jobs });
+    },
+  });
+
+  const disposeJobsCancelRoute = ctx.webServer.register({
+    kind: 'exact',
+    path: '/plugin/dsh-opencode-native/jobs/cancel',
+    async handler(request, response) {
+      if ((request.method || 'GET') !== 'POST') {
+        respond(request, response, 405, { ok: false, error: 'method-not-allowed' });
+        return;
+      }
+      try {
+        const body = await readJsonBody(request);
+        if (!body || typeof body.sessionId !== 'string' || typeof body.shellId !== 'string') {
+          respond(request, response, 400, { ok: false, error: 'session-and-shell-required' });
+          return;
+        }
+        const ok = await scopedShellJobs?.cancel(body.shellId, body.sessionId);
+        if (!ok) {
+          respond(request, response, 404, { ok: false, error: 'job-not-found' });
+          return;
+        }
+        respond(request, response, 200, { ok: true });
+      } catch (error) {
+        respond(request, response, 500, { ok: false, error: error instanceof Error ? error.message : String(error) });
       }
     },
   });
@@ -688,6 +760,8 @@ export function apply(ctx) {
         /* ignore */
       }
       try { disposeIconDataRoute(); } catch { /* ignore */ }
+      try { disposeJobsRoute(); } catch { /* ignore */ }
+      try { disposeJobsCancelRoute(); } catch { /* ignore */ }
       try { disposeNewSessionIntentRoute(); } catch { /* ignore */ }
       try { disposePriorityImportRoute(); } catch { /* ignore */ }
       try { disposeFormsRoute(); } catch { /* ignore */ }
@@ -695,7 +769,7 @@ export function apply(ctx) {
       try { disposeFormCancelRoute(); } catch { /* ignore */ }
       try { formService?.stop(); } catch { /* ignore */ }
       if (sessionListTimer !== null) { clearInterval(sessionListTimer); sessionListTimer = null }
-      try { nativeShellJobs?.stop(); } catch { /* ignore */ }
+      try { scopedShellJobs?.stop(); } catch { /* ignore */ }
       try { await mirrorWorker?.stopAndWait?.(); } catch { /* ignore */ }
       try { importQueue?.stop(); } catch { /* ignore */ }
       // Wait for an in-flight startup bootstrap before clearing derived data,
