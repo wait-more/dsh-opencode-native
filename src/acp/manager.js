@@ -39,6 +39,8 @@ const REGISTRY_TTL_MS = 24 * 60 * 60 * 1000;
 const DETECTION_TTL_MS = 10 * 1000;
 const MODEL_CATALOG_TTL_MS = 5 * 60 * 1000;
 const MODEL_REFRESH_RETRY_MS = 30 * 1000;
+const MODEL_REFRESH_RETRY_BASE_MS = 15 * 1000;
+const MODEL_REFRESH_RETRY_MAX_MS = 5 * 60 * 1000;
 
 function text(value) {
   return typeof value === 'string' ? value : '';
@@ -63,10 +65,16 @@ function providerName(agent) {
 /**
  * Create the manager. `start()` is idempotent and must be called by `apply`.
  */
-export function createAcpManager(ctx) {
+export function createAcpManager(ctx, settings = {}) {
   const logger = ctx.logger ?? console;
   const subprocess = ctx.subprocess;
   const runner = createAcpRunner({ subprocess, logger });
+  const retryBaseMs = Number.isFinite(settings.modelRefreshRetryBaseMs) && settings.modelRefreshRetryBaseMs > 0
+    ? Number(settings.modelRefreshRetryBaseMs)
+    : MODEL_REFRESH_RETRY_BASE_MS;
+  const retryMaxMs = Number.isFinite(settings.modelRefreshRetryMaxMs) && settings.modelRefreshRetryMaxMs >= retryBaseMs
+    ? Number(settings.modelRefreshRetryMaxMs)
+    : Math.max(MODEL_REFRESH_RETRY_MAX_MS, retryBaseMs);
 
   let config = {
     version: 1,
@@ -93,6 +101,9 @@ export function createAcpManager(ctx) {
   let sessionOptionsListener = null;
   const modelRefreshTasks = new Map();
   const modelRefreshAttempts = new Map();
+  const modelRefreshFailures = new Map();
+  const modelRefreshRetryTimers = new Map();
+  const agentProbeTasks = new Map();
 
   const chat = createAcpChatProvider({
     ctx,
@@ -553,6 +564,10 @@ export function createAcpManager(ctx) {
         logger.warn?.(`[acp-agents] could not register provider "${providerName(agent)}": ${toError(error).message}`);
       }
     }
+    for (const agentId of [...modelRefreshRetryTimers.keys()]) {
+      const agent = config.agents.find((entry) => entry.id === agentId);
+      if (!agent || !agent.enabled) clearModelRefreshRetry(agentId);
+    }
     try {
       registerTools();
     } catch (error) {
@@ -582,6 +597,7 @@ export function createAcpManager(ctx) {
     started = true;
     startPromise = initialize();
     await startPromise;
+    if (!disposed) startModelRefreshOnStartup();
     return state();
   }
 
@@ -872,7 +888,7 @@ export function createAcpManager(ctx) {
     });
   }
 
-  async function testAgent(id) {
+  async function testAgentOnce(id) {
     const agentId = text(id).trim();
     const agent = config.agents.find((entry) => entry.id === agentId);
     if (agent === undefined) throw new Error(`agent "${agentId}" does not exist`);
@@ -914,21 +930,86 @@ export function createAcpManager(ctx) {
     return { agentId, test: lastTest };
   }
 
+  async function testAgent(id) {
+    const agentId = text(id).trim();
+    const running = agentProbeTasks.get(agentId);
+    if (running !== undefined) return running;
+    const task = (async () => {
+      try {
+        const result = await testAgentOnce(agentId);
+        if (result?.test?.ok === true) clearModelRefreshRetry(agentId);
+        return result;
+      } finally {
+        agentProbeTasks.delete(agentId);
+      }
+    })();
+    agentProbeTasks.set(agentId, task);
+    return task;
+  }
+
   async function refreshAgentModels(agentId) {
     const running = modelRefreshTasks.get(agentId);
     if (running !== undefined) return running;
     const task = (async () => {
       modelRefreshAttempts.set(agentId, Date.now());
+      let outcome;
       try {
         const result = await testAgent(agentId);
-        if (result?.test?.ok === true) return { ok: true, error: null };
-        return { ok: false, error: text(result?.test?.error) || 'ACP probe failed' };
+        outcome = result?.test?.ok === true
+          ? { ok: true, error: null }
+          : { ok: false, error: text(result?.test?.error) || 'ACP probe failed' };
       } catch (error) {
-        return { ok: false, error: toError(error).message };
+        outcome = { ok: false, error: toError(error).message };
       }
+      if (outcome.ok) {
+        clearModelRefreshRetry(agentId);
+      } else {
+        const failures = (modelRefreshFailures.get(agentId) ?? 0) + 1;
+        modelRefreshFailures.set(agentId, failures);
+        scheduleModelRefreshRetry(agentId, failures);
+      }
+      return outcome;
     })().finally(() => { modelRefreshTasks.delete(agentId); });
     modelRefreshTasks.set(agentId, task);
     return task;
+  }
+
+  function clearModelRefreshRetry(agentId) {
+    const timer = modelRefreshRetryTimers.get(agentId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      modelRefreshRetryTimers.delete(agentId);
+    }
+    modelRefreshFailures.delete(agentId);
+  }
+
+  function scheduleModelRefreshRetry(agentId, failures) {
+    if (disposed) return;
+    const agent = config.agents.find((entry) => entry.id === agentId);
+    if (!agent || !agent.enabled) return;
+    const previous = modelRefreshRetryTimers.get(agentId);
+    if (previous !== undefined) clearTimeout(previous);
+    const exponent = Math.max(0, Math.min(20, failures - 1));
+    const delayMs = Math.min(retryMaxMs, retryBaseMs * (2 ** exponent));
+    const timer = setTimeout(() => {
+      modelRefreshRetryTimers.delete(agentId);
+      if (disposed) return;
+      const current = config.agents.find((entry) => entry.id === agentId);
+      if (!current || !current.enabled) return;
+      traceImport(process.env, 'acp.models.retry.fire', { agentId, attempt: failures + 1 });
+      refreshModelsInBackground(agentId, 'retry');
+    }, delayMs);
+    timer.unref?.();
+    modelRefreshRetryTimers.set(agentId, timer);
+    traceImport(process.env, 'acp.models.retry.schedule', { agentId, failures, delayMs });
+  }
+
+  function startModelRefreshOnStartup() {
+    for (const agent of config.agents) {
+      if (!agent.enabled) continue;
+      traceImport(process.env, 'acp.models.startup', { agentId: agent.id });
+      void refreshModelsInBackground(agent.id, 'startup');
+    }
   }
 
   /** Force one probe and model-cache refresh for an ACP provider. */
@@ -939,10 +1020,10 @@ export function createAcpManager(ctx) {
     return refreshAgentModels(info.agentId);
   }
 
-  function refreshModelsInBackground(agentId) {
-    traceImport(process.env, 'acp.models.refresh.start', { agentId });
+  function refreshModelsInBackground(agentId, reason = 'background') {
+    traceImport(process.env, 'acp.models.refresh.start', { agentId, reason });
     void refreshAgentModels(agentId).then((result) => {
-      traceImport(process.env, 'acp.models.refresh.end', { agentId, ok: result.ok, error: result.error });
+      traceImport(process.env, 'acp.models.refresh.end', { agentId, reason, ok: result.ok, error: result.error });
       if (!result.ok) logger.warn?.(`[acp-agents] could not refresh models for "${agentId}": ${result.error}`);
     });
   }
@@ -1018,6 +1099,9 @@ export function createAcpManager(ctx) {
   async function dispose() {
     if (disposed) return;
     disposed = true;
+    for (const timer of modelRefreshRetryTimers.values()) clearTimeout(timer);
+    modelRefreshRetryTimers.clear();
+    modelRefreshFailures.clear();
     for (const disposeTool of toolDisposers) {
       try {
         disposeTool();

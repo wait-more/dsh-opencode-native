@@ -450,6 +450,107 @@ await test('forced model refresh probes the ACP agent and republishes its catalo
   assert.equal((await manager.refreshModels('acp-does-not-exist')).ok, false);
 });
 
+await test('startup proactively refreshes and publishes enabled ACP model catalogs', async () => {
+  const savedHome = process.env.DSH_HOME;
+  const savedMockLog = process.env.MOCK_ACP_LOG;
+  const startupHome = mkdtempSync(join(tmpdir(), 'acp-startup-home-'));
+  try {
+    process.env.DSH_HOME = startupHome;
+    const probeLog = join(startupHome, 'mock-probes.log');
+    process.env.MOCK_ACP_LOG = probeLog;
+    const seedRecords = { providers: new Set(), tools: new Set(), activations: [], llmProviders: [], llmAdapter: null, selected: null, recorded: null, resolved: null };
+    const seed = createAcpManager(fakeContext(seedRecords));
+    await seed.start();
+    const seeded = await seed.saveAgent({
+      name: 'Startup Mock ACP',
+      command: process.execPath,
+      args: [mock],
+      enabled: true,
+      permission: 'allow',
+      source: 'manual',
+    });
+    const agentId = seeded.config.agents[0].id;
+    await seed.dispose();
+
+    const records2 = { providers: new Set(), tools: new Set(), activations: [], llmProviders: [], llmAdapter: null, selected: null, recorded: null, resolved: null };
+    const restarted = createAcpManager(fakeContext(records2), { modelRefreshRetryBaseMs: 60, modelRefreshRetryMaxMs: 240 });
+    await restarted.start();
+    const provider = `acp-${agentId}`;
+    const [forced, testedInParallel] = await Promise.all([
+      restarted.refreshModels(provider),
+      restarted.testAgent(agentId),
+    ]);
+    assert.equal(forced.ok, true, forced.error || '');
+    assert.equal(testedInParallel?.test?.ok, true);
+    let agent;
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      agent = (await restarted.state()).config.agents[0];
+      if (agent?.lastTest?.ok === true) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(agent?.lastTest?.ok, true);
+    const models = await restarted.listModels(provider);
+    assert.ok(models.some((model) => model.id === 'mock-1'));
+    const probeMethods = readFileSync(probeLog, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line).method);
+    assert.equal(probeMethods.filter((method) => method === 'initialize').length, 1, 'startup and manual refresh must share one probe task');
+    await restarted.dispose();
+  } finally {
+    process.env.DSH_HOME = savedHome;
+    if (savedMockLog === undefined) delete process.env.MOCK_ACP_LOG;
+    else process.env.MOCK_ACP_LOG = savedMockLog;
+    rmSync(startupHome, { recursive: true, force: true });
+  }
+});
+
+await test('failed startup model refresh retries automatically and stops after dispose', async () => {
+  const savedHome = process.env.DSH_HOME;
+  const retryHome = mkdtempSync(join(tmpdir(), 'acp-retry-home-'));
+  try {
+    process.env.DSH_HOME = retryHome;
+    const seedRecords = { providers: new Set(), tools: new Set(), activations: [], llmProviders: [], llmAdapter: null, selected: null, recorded: null, resolved: null };
+    const seed = createAcpManager(fakeContext(seedRecords));
+    await seed.start();
+    await seed.saveAgent({
+      name: 'Broken ACP',
+      command: process.execPath,
+      args: ['-e', 'process.exit(1)'],
+      enabled: true,
+      permission: 'allow',
+      source: 'manual',
+    });
+    await seed.dispose();
+
+    const records2 = { providers: new Set(), tools: new Set(), activations: [], llmProviders: [], llmAdapter: null, selected: null, recorded: null, resolved: null };
+    const restarted = createAcpManager(fakeContext(records2), { modelRefreshRetryBaseMs: 40, modelRefreshRetryMaxMs: 160 });
+    await restarted.start();
+    let firstAt = null;
+    const firstDeadline = Date.now() + 5000;
+    while (Date.now() < firstDeadline) {
+      const agent = (await restarted.state()).config.agents[0];
+      if (agent?.lastTest?.ok === false) { firstAt = agent.lastTest.at; break; }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(firstAt, 'first startup model probe should fail and record lastTest');
+    let retriedAt = null;
+    const retryDeadline = Date.now() + 4000;
+    while (Date.now() < retryDeadline) {
+      const agent = (await restarted.state()).config.agents[0];
+      if (agent?.lastTest?.at > firstAt) { retriedAt = agent.lastTest.at; break; }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(retriedAt && retriedAt > firstAt, 'failed startup refresh should retry automatically');
+    await restarted.dispose();
+    const afterDispose = (await loadConfig()).agents[0].lastTest.at;
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    const later = (await loadConfig()).agents[0].lastTest.at;
+    assert.equal(later, afterDispose, 'dispose should stop pending model refresh timers');
+  } finally {
+    process.env.DSH_HOME = savedHome;
+    rmSync(retryHome, { recursive: true, force: true });
+  }
+});
+
 await manager.dispose();
 rmSync(home, { recursive: true, force: true });
 rmSync(cwd, { recursive: true, force: true });
