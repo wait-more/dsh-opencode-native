@@ -250,6 +250,7 @@ test('mirror worker yields before completed-message append while a native turn i
     ]
     let nativeEvents = [{ type: 'turn/start', data: { turn: 7 } }]
     const appended = []
+    const appendedCompleted = []
     const worker = createMirrorWorker({
       ctx: {
         logger: { info() {}, warn() {} },
@@ -268,6 +269,97 @@ test('mirror worker yields before completed-message append while a native turn i
     assert.deepEqual(appended, [['new-user', 'new-assistant', 'new-idle']])
     saved = (await loadSessionMap(undefined, env)).get(oc)
     assert.equal(saved.lastMirroredMessageId, 'new-idle')
+    worker.stop()
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('mirror worker adopts an unowned orphaned OpenCode turn and streams its assistant', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-adopt-'))
+  const env = { ...process.env, DSH_HOME: dir }
+  try {
+    const oc = 'ses_adopt'
+    const dshId = 'dsh-adopt'
+    await saveSessionMap(new Map([[oc, { openCodeSessionId: oc, dshSessionId: dshId, agentId: 'opencode', cwd: 'C:\\w', status: 'active', lastMirroredMessageId: 'old' }]]), undefined, env)
+    const userAt = 40
+    const turnStartAt = 45
+    const nativeEvents = [
+      { type: 'turn/start', data: { turn: 9 }, time: turnStartAt },
+      { type: 'step/start', data: { turn: 9, step: 1 }, time: turnStartAt },
+      { type: 'user/message', data: { source: { kind: 'user' } }, time: turnStartAt },
+    ]
+    const recent = [
+      { id: 'idle', type: 'idle', time: { created: 70 }, outcome: 'succeeded' },
+      { id: 'assistant', type: 'assistant', finish: 'stop', time: { created: 65, completed: 69 }, content: [{ type: 'text', text: '模型回复' }] },
+      { id: 'user', type: 'user', time: { created: userAt }, text: 'OpenCode 用户消息' },
+      { id: 'old', type: 'idle', time: { created: 10 } },
+    ]
+    const appended = []
+    const appendedCompleted = []
+    const worker = createMirrorWorker({
+      ctx: {
+        logger: { info() {}, warn() {} },
+        agents: { get: () => undefined },
+        sessions: { get: () => null },
+        sessionData: {
+          async open() { return { header: { id: dshId }, snapshotEvents: () => nativeEvents, async close() {} } },
+        },
+      },
+      env,
+      client: { async getRecentMessages() { return recent } },
+      appendStep: async (_ctx, _id, message, opts) => {
+        appended.push({ id: message.id, turn: opts.turn, step: opts.step, stepOpen: opts.stepOpen })
+        if (message.finish === 'stop') {
+          nativeEvents.push({ type: 'step/end', data: { turn: opts.turn, step: opts.step }, time: message.time?.completed ?? Date.now() })
+          nativeEvents.push({ type: 'turn/end', data: { turn: opts.turn }, time: message.time?.completed ?? Date.now() })
+        }
+        return message.finish === 'stop'
+      },
+      append: async (_ctx, _id, messages) => {
+        appendedCompleted.push(messages.map((message) => message.id))
+        return messages.length
+      },
+    })
+    await worker.tick()
+    assert.deepEqual(appended, [{ id: 'assistant', turn: 9, step: 1, stepOpen: true }])
+    await worker.tick()
+    assert.deepEqual(appendedCompleted, [['idle']])
+    let saved = (await loadSessionMap(undefined, env)).get(oc)
+    assert.equal(saved.mirrorOpenTurn, undefined)
+    assert.equal(saved.lastMirroredMessageId, 'idle')
+    worker.stop()
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('mirror worker full-resyncs assistant messages when the cursor leaves the recent window', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-resync-'))
+  const env = { ...process.env, DSH_HOME: dir }
+  try {
+    const oc = 'ses_resync'
+    const dshId = 'dsh-resync'
+    await saveSessionMap(new Map([[oc, { openCodeSessionId: oc, dshSessionId: dshId, agentId: 'opencode', cwd: 'C:\\w', status: 'active', lastMirroredMessageId: 'old', mirrorOpenTurn: 4, mirrorOpenStep: 1 }]]), undefined, env)
+    const assistant = { id: 'assistant', type: 'assistant', finish: 'stop', time: { created: 60, completed: 65 }, content: [{ type: 'text', text: '全量补回的模型回复' }] }
+    const idle = { id: 'idle', type: 'idle', time: { created: 70 }, outcome: 'succeeded' }
+    const full = [idle, assistant, { id: 'user', type: 'user', time: { created: 50 }, text: 'OpenCode 用户消息' }, { id: 'old', type: 'idle', time: { created: 10 } }]
+    const recent = [idle, assistant, { id: 'user', type: 'user', time: { created: 50 } }]
+    const appended = []
+    const worker = createMirrorWorker({
+      ctx: { logger: { info() {}, warn() {} }, sessions: { get: () => null } },
+      env,
+      client: {
+        async getRecentMessages() { return recent },
+        async fetchAllMessages() { return full },
+      },
+      closeOpenTurn: async () => true,
+      append: async (_ctx, _id, messages) => {
+        appended.push(messages.map((message) => message.id))
+        return messages.length
+      },
+    })
+    await worker.tick()
+    assert.deepEqual(appended, [['user', 'assistant', 'idle']])
+    let saved = (await loadSessionMap(undefined, env)).get(oc)
+    assert.equal(saved.mirrorOpenTurn, undefined)
+    assert.equal(saved.lastMirroredMessageId, 'idle')
     worker.stop()
   } finally { await rm(dir, { recursive: true, force: true }) }
 })

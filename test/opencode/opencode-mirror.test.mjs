@@ -59,6 +59,17 @@ test('settled rules cover user, completed assistant, error assistant and idle', 
   assert.equal(isSettledExternalMessage({ type: 'idle' }), true)
   assert.equal(isSettledExternalMessage({ type: 'synthetic' }), true)
   assert.equal(isSettledExternalMessage({ type: 'model-switched' }), true)
+  assert.equal(isSettledExternalMessage({ type: 'system' }), true)
+})
+
+test('system metadata after the cursor cannot block assistant mirroring', () => {
+  const newestFirst = [
+    { id: 'idle2', type: 'idle', time: { created: 40 } },
+    { id: 'a2', type: 'assistant', finish: 'stop', time: { created: 35, completed: 39 } },
+    { id: 'sys', type: 'system', time: { created: 30 } },
+    { id: 'idle1', type: 'idle', time: { created: 20 } },
+  ]
+  assert.deepEqual(advanceCursor(newestFirst, 'idle1').messages.map((m) => m.id), ['sys', 'a2', 'idle2'])
 })
 
 test('advanceCursor does not let model-switched metadata block or split a live turn', () => {

@@ -18,7 +18,11 @@ export function isSettledExternalMessage(message) {
   if (message.type === 'user') return true
   // OpenCode v2 metadata records are already final when returned by /message.
   // They carry no transcript content but must not block the cursor forever.
-  if (message.type === 'model-switched' || message.type === 'synthetic') return true
+  // `system` records are OpenCode system-prompt/context metadata. They are
+  // already final and carry no user-visible transcript, but they can appear
+  // between the cursor and the next assistant reply. Treating them as unsettled
+  // blocks advanceCursor forever (user shows, model replies never mirror).
+  if (message.type === 'model-switched' || message.type === 'synthetic' || message.type === 'system') return true
   if (message.type === 'assistant') return Boolean(message.time && (message.time.completed || message.finish))
   return false
 }
