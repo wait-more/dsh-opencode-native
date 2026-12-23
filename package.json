@@ -1,6 +1,6 @@
 {
   "name": "dsh-opencode-native",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Expose existing OpenCode sessions as native DeepSeek Harness sessions while OpenCode keeps ownership of turns, tools, permissions, models, context and compaction.",
   "license": "MIT",
   "homepage": "https://github.com/wait-more/dsh-opencode-native",
@@ -18,7 +18,7 @@
   ],
   "engines": {
     "node": ">=22",
-    "dsh": "^0.3.0-rc.4"
+    "dsh": "^0.3.0-rc.5"
   },
   "type": "module",
   "exports": {
@@ -37,6 +37,7 @@
     "index.json",
     "README.md",
     "README.en.md",
+    "CHANGELOG.md",
     "LICENSE",
     "docs"
   ],

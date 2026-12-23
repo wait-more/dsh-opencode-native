@@ -8,7 +8,7 @@ import { confirmOpenCodeDeleted, deleteNativeSession, cleanupAllNativeMirrors, h
 import { createMirrorWorker } from '../../src/opencode/mirror-worker.js'
 import { loadSessionMap, saveSessionMap } from '../../src/opencode/session-map.js'
 import { loadSessionRecords, saveSessionRecords } from '../../src/acp/store.js'
-import { classifyBundleUnload, waitForBundleRemoval } from '../../src/opencode/unload.js'
+import { classifyBundleUnload, isHostShuttingDown, waitForBundleRemoval } from '../../src/opencode/unload.js'
 
 test('SSE parser reads authoritative session.deleted payload across chunk boundaries', async () => {
   const payload = { type: 'session.deleted', data: { sessionID: 'ses_gone' }, durable: { seq: 1 } }
@@ -197,6 +197,19 @@ test('unload classification distinguishes selected bundle, in-flight removal, an
   let polls = 0
   const removing = { async listBundles() { polls += 1; return polls < 2 ? [{ name: 'dsh-opencode-native', installed: true, enabled: false }] : [] } }
   assert.equal(await waitForBundleRemoval(removing, 'dsh-opencode-native', { attempts: 5, intervalMs: 1 }), true)
+})
+
+test('host shutdown detection distinguishes whole-tree disposal from individual plugin unload', () => {
+  const activeRoot = { state: 2 }
+  const unloadingRoot = { state: 5 }
+  const disposedRoot = { state: 4 }
+  const pluginFiber = { state: 5, parent: { fiber: activeRoot } }
+  assert.equal(isHostShuttingDown({ fiber: pluginFiber }), false)
+  assert.equal(isHostShuttingDown({ fiber: { state: 5, parent: { fiber: unloadingRoot } } }), true)
+  assert.equal(isHostShuttingDown({ fiber: { state: 5, parent: { fiber: disposedRoot } } }), true)
+  const middle = { state: 5, parent: { fiber: unloadingRoot } }
+  assert.equal(isHostShuttingDown({ fiber: { state: 5, parent: { fiber: middle } } }), true)
+  assert.equal(isHostShuttingDown({}), false)
 })
 
 test('created event keeps root parentless session and ignores child sessions', () => {

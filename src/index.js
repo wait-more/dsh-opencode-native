@@ -32,7 +32,7 @@ import { createMirrorWorker } from './opencode/mirror-worker.js';
 import { loadSessionMap, saveSessionMap } from './opencode/session-map.js';
 import { setNewSessionIntent } from './opencode/new-session.js';
 import { cleanupAllNativeMirrors, hideAllNativeMirrors } from './opencode/deletion.js';
-import { classifyBundleUnload, waitForBundleRemoval } from './opencode/unload.js';
+import { classifyBundleUnload, isHostShuttingDown, waitForBundleRemoval } from './opencode/unload.js';
 import { discoverLazyOpenCodeSessions, createImportQueue } from './opencode/lazy-import.js';
 import { withSessionMapLock } from './opencode/map-lock.js';
 import { resolveImportConcurrency } from './opencode/concurrency.js';
@@ -904,10 +904,16 @@ export function apply(ctx) {
       try { await mirrorWorker?.drain?.(); } catch { /* ignore cancelled child imports */ }
       const packageName = 'dsh-opencode-native';
       try {
+        if (isHostShuttingDown(ctx)) {
+          traceImport(env, 'plugin.unload.host-shutdown-skip', {});
+          logger.info?.('[opencode-native] host shutdown detected; keeping mirrored sessions and mappings');
+          return;
+        }
         const kind = await classifyBundleUnload(pluginManager, packageName);
-        if (kind === 'uninstall' || kind === 'unknown') {
+        traceImport(env, 'plugin.unload.kind', { kind });
+        if (kind === 'uninstall') {
           await withSessionMapLock(() => cleanupAllNativeMirrors({ ctx: cleanupCtx, env, logger }));
-        } else {
+        } else if (kind === 'temporary-disable' || kind === 'maybe-uninstall') {
           // Temporary disable: archive/hide mirrors without deleting native
           // logs, mappings, ACP records or OpenCode source sessions.
           await withSessionMapLock(() => hideAllNativeMirrors({ ctx: cleanupCtx, env, logger }));
@@ -922,6 +928,10 @@ export function apply(ctx) {
               logger.warn?.(`[opencode-native] deferred uninstall cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
             });
           }
+        } else {
+          // Unknown classification is not proof of uninstall. Keep mirrors to
+          // avoid data loss or a full re-import on the next startup.
+          traceImport(env, 'plugin.unload.unknown-skip', {});
         }
       } catch (error) {
         logger.warn?.(`[opencode-native] uninstall cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
