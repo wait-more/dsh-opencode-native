@@ -17,6 +17,7 @@ window.__ModuleLoader__.load({
     const FORM_CANCEL_URL = '/plugin/dsh-opencode-native/forms/cancel';
     const JOBS_URL = '/plugin/dsh-opencode-native/jobs';
     const JOBS_CANCEL_URL = '/plugin/dsh-opencode-native/jobs/cancel';
+    const STATUS_URL = '/plugin/dsh-opencode-native/status';
     const LABEL = 'OpenCode 原生会话';
     let openCodeIds = new Set();
     let pendingSessions = [];
@@ -28,6 +29,8 @@ window.__ModuleLoader__.load({
     let pendingForms = [];
     let formsInflight = null;
     let formsLastFetch = 0;
+    let serviceStatus = null;
+    let statusLastFetch = 0;
     const listeners = new Set();
 
     async function refresh() {
@@ -62,6 +65,68 @@ window.__ModuleLoader__.load({
         .catch(() => {})
         .finally(() => { formsInflight = null; });
       return formsInflight;
+    }
+
+    async function refreshStatus() {
+      if (Date.now() - statusLastFetch < 900) return;
+      statusLastFetch = Date.now();
+      try {
+        const response = await fetch(STATUS_URL, { credentials: 'same-origin', headers: { accept: 'application/json' }, cache: 'no-store' });
+        if (!response.ok) return;
+        const data = await response.json();
+        if (!data || !data.opencode || typeof data.opencode.service !== 'string') return;
+        const previous = serviceStatus;
+        serviceStatus = data.opencode;
+        if (!previous || previous.service !== serviceStatus.service) {
+          for (const listener of [...listeners]) listener();
+        }
+      } catch { /* status is advisory; the host retries in the background */ }
+    }
+
+    /** One-shot native-style toast on unavailable/connected transitions. */
+    function OpenCodeServiceNotice() {
+      const [, force] = React.useState(0);
+      React.useEffect(() => {
+        const listener = () => force((value) => value + 1);
+        listeners.add(listener);
+        void refreshStatus();
+        return () => { listeners.delete(listener); };
+      }, []);
+      const [shown, setShown] = React.useState('');
+      const alertStateRef = React.useRef('');
+      React.useEffect(() => {
+        const status = serviceStatus ? serviceStatus.service : '';
+        if (status === 'unavailable' && alertStateRef.current !== 'unavailable') {
+          alertStateRef.current = 'unavailable';
+          setShown('OpenCode 服务未启动，启动后会自动导入会话');
+        } else if (status === 'connected' && alertStateRef.current === 'unavailable') {
+          alertStateRef.current = 'connected';
+          setShown('已连接 OpenCode，正在导入会话。');
+        } else if (status === 'connected' && alertStateRef.current !== 'connected') {
+          alertStateRef.current = 'connected';
+        }
+      }, [serviceStatus]);
+      React.useEffect(() => {
+        if (!shown) return undefined;
+        const timer = setTimeout(() => setShown(''), 5000);
+        return () => clearTimeout(timer);
+      }, [shown]);
+      if (!shown) return null;
+      return h('div', {
+        role: 'status', 'data-opencode-native-status': serviceStatus?.service || '',
+        style: {
+          position: 'fixed', top: 40, left: '50%', transform: 'translateX(-50%)', zIndex: 1101,
+          maxWidth: 'min(640px, calc(100vw - 48px))', padding: '12px 16px', borderRadius: 'var(--dsw-radius-lg, 12px)',
+          background: 'var(--dsw-alias-toast-bg, var(--dsw-specific-sidebar-fill, rgba(24,26,32,.94)))',
+          color: 'var(--dsw-alias-toast-label, var(--dsw-alias-label-primary, inherit))',
+          boxShadow: 'var(--dsw-shadow-lv3, 0 8px 24px rgba(0,0,0,.28))',
+          fontFamily: 'inherit', fontSize: 14, lineHeight: '22px', display: 'flex', alignItems: 'center', gap: 10,
+          pointerEvents: 'none',
+        },
+      },
+        h('span', { 'aria-hidden': true, style: { flex: 'none', fontSize: 16 } }, serviceStatus?.service === 'connected' ? '✓' : '⚠'),
+        h('span', { style: { minWidth: 0 } }, shown),
+      );
     }
 
     function OpenCodeIcon({ size = 15 }) {
@@ -210,6 +275,8 @@ window.__ModuleLoader__.load({
       const [showAll, setShowAll] = React.useState(false);
       const [opening, setOpening] = React.useState(null);
       const [notice, setNotice] = React.useState('');
+      const serviceState = serviceStatus ? serviceStatus.service : '';
+      const serviceWaiting = serviceState === 'unavailable' || serviceState === 'starting';
       React.useEffect(() => {
         const listener = () => force((value) => value + 1);
         listeners.add(listener);
@@ -255,14 +322,16 @@ window.__ModuleLoader__.load({
           setNotice(failed ? (`导入失败：${failed.error || '请稍后重试'}`) : '导入未完成，请稍后重试。');
         }
       }, [pendingSessions, failedSessions, opening]);
-      if (!loaded) return null;
-      if (pendingSessions.length === 0 && !opening && !notice) return null;
+      if (!loaded && !serviceWaiting) return null;
+      if (pendingSessions.length === 0 && !opening && !notice && !serviceWaiting) return null;
       const openingId = opening ? opening.openCodeSessionId : '';
       const busy = Boolean(opening);
       const visibleLimit = 5;
       const hiddenCount = Math.max(0, pendingSessions.length - visibleLimit);
       const visiblePending = showAll ? pendingSessions : pendingSessions.slice(0, visibleLimit);
-      const headerLabel = pendingSessions.length > 0 ? `正在导入 OpenCode 会话（${pendingSessions.length}）` : 'OpenCode 会话导入';
+      const headerLabel = serviceWaiting
+        ? (serviceState === 'starting' ? '正在连接 OpenCode…' : 'OpenCode 服务未启动')
+        : (pendingSessions.length > 0 ? `正在导入 OpenCode 会话（${pendingSessions.length}）` : 'OpenCode 会话导入');
       async function prioritize(item) {
         if (busy) return;
         setNotice('');
@@ -285,11 +354,14 @@ window.__ModuleLoader__.load({
       }
       return h('aside', {
         'data-opencode-native-pending': '',
+        'data-opencode-native-service': serviceState || '',
         'aria-label': headerLabel,
         style: {
           position: 'fixed', left: 12, bottom: 70, zIndex: 1200, width: 'min(270px, calc(100vw - 24px))',
           maxHeight: 'min(46vh, 360px)', display: 'flex', flexDirection: 'column', overflow: 'hidden',
-          borderRadius: 12, border: '1px solid var(--dsw-alias-border-secondary, rgba(128,128,128,.24))',
+          borderRadius: 12, border: serviceState === 'unavailable'
+            ? '1px solid var(--dsw-alias-state-warn-border, rgba(245,158,11,.55))'
+            : '1px solid var(--dsw-alias-border-secondary, rgba(128,128,128,.24))',
           background: 'var(--dsw-specific-sidebar-fill, rgba(24,26,32,.94))',
           color: 'var(--dsw-alias-label-primary, inherit)', boxShadow: '0 10px 30px rgba(0,0,0,.28)',
           backdropFilter: 'blur(12px)', fontFamily: 'inherit',
@@ -297,6 +369,15 @@ window.__ModuleLoader__.load({
       },
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, padding: '8px 8px 6px 10px' } },
           h(OpenCodeIcon, { size: 15 }),
+          serviceWaiting ? h('span', {
+            'aria-hidden': true,
+            style: {
+              flex: 'none', width: 8, height: 8, borderRadius: '50%',
+              background: serviceState === 'unavailable'
+                ? 'var(--dsw-alias-state-warn-primary, #f59e0b)'
+                : 'var(--dsw-alias-label-tertiary, rgba(128,128,128,.8))',
+            },
+          }) : null,
           h('span', { style: { flex: 1, fontSize: 12, fontWeight: 600, whiteSpace: 'nowrap' } }, headerLabel),
           h('button', {
             type: 'button', title: collapsed ? '展开' : '收起', 'aria-expanded': !collapsed,
@@ -305,6 +386,12 @@ window.__ModuleLoader__.load({
           }, collapsed ? '▸' : '▾'),
         ),
         !collapsed ? h(React.Fragment, null,
+          serviceWaiting ? h('div', {
+            role: 'status', 'data-opencode-native-status': serviceState,
+            style: { padding: '0 10px 8px', fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-secondary, rgba(128,128,128,.9))' },
+          }, serviceState === 'unavailable'
+            ? '启动 OpenCode 后会自动导入会话，无需重启 DSH。'
+            : '等待 OpenCode 服务可用…') : null,
           h('div', { style: { flex: '1 1 auto', minHeight: 0, overflowY: 'auto', padding: '0 4px 4px', display: 'flex', flexDirection: 'column', gap: 1 } },
             visiblePending.map((item) => h(PendingImportRow, {
               key: item.openCodeSessionId, item, openingId, disabled: busy, onPrioritize: prioritize,
@@ -678,9 +765,11 @@ window.__ModuleLoader__.load({
       ctx.effect(() => {
         void refresh();
         void refreshForms(true);
+        void refreshStatus();
         const timer = setInterval(() => { void refresh(); }, 2000);
         const formTimer = setInterval(() => { void refreshForms(); }, 1000);
-        return () => { clearInterval(timer); clearInterval(formTimer); listeners.clear(); stopOpenCodeJobObservers(); };
+        const statusTimer = setInterval(() => { void refreshStatus(); }, 1500);
+        return () => { clearInterval(timer); clearInterval(formTimer); clearInterval(statusTimer); listeners.clear(); stopOpenCodeJobObservers(); };
       }, 'opencode-native: session badge and new-session data');
       ctx.slots.inject('sidebar.session.row.trailing', () => ctx.slots.register(
         { name: 'sidebar.session.row.trailing', id: 'opencode-native.row-badge', order: 20 },
@@ -697,6 +786,10 @@ window.__ModuleLoader__.load({
       ctx.slots.inject('shell.overlay', () => ctx.slots.register(
         { name: 'shell.overlay', id: 'opencode-native.forms', order: 950 },
         OpenCodeFormDialog,
+      ));
+      ctx.slots.inject('shell.overlay', () => ctx.slots.register(
+        { name: 'shell.overlay', id: 'opencode-native.service-status', order: 980 },
+        OpenCodeServiceNotice,
       ));
       if (typeof ctx.inject === 'function') {
         ctx.inject(['sessionPanelActivities'], (scope) => {

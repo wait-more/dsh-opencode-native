@@ -29,7 +29,7 @@ import { createAcpManager } from './acp/manager.js';
 import { bootstrapOpenCodeNative, ensureOpenCodeAgent, republishActiveSessions } from './opencode/bootstrap.js';
 import { readOpenCodeService, createOpenCodeClient } from './opencode/source.js';
 import { createMirrorWorker } from './opencode/mirror-worker.js';
-import { loadSessionMap } from './opencode/session-map.js';
+import { loadSessionMap, saveSessionMap } from './opencode/session-map.js';
 import { setNewSessionIntent } from './opencode/new-session.js';
 import { cleanupAllNativeMirrors, hideAllNativeMirrors } from './opencode/deletion.js';
 import { classifyBundleUnload, waitForBundleRemoval } from './opencode/unload.js';
@@ -251,6 +251,171 @@ export function apply(ctx) {
   let importQueue = null;
   let unloading = false;
   let initPromise = Promise.resolve(null);
+  // OpenCode service may not be running when the plugin starts. Keep this
+  // status tiny and retry with bounded backoff; once reachable, reuse the
+  // existing lazy discovery + import queue and mirror worker.
+  const openCodeStatus = {
+    service: 'starting', // starting | unavailable | connected | disconnected
+    changedAt: Date.now(),
+    retryInMs: 0,
+    attempts: 0,
+  };
+  let serviceRetryTimer = null;
+  let serviceRetryAttempt = 0;
+  let serviceRecoveryTimer = null;
+  let serviceRecoveryBusy = false;
+  let discoveredAgent = null;
+
+  const retryDelayMs = (attempt) => Math.min(60000, 5000 * (2 ** Math.max(0, Math.min(4, attempt))))
+  const setOpenCodeStatus = (next, extra = {}) => {
+    if (openCodeStatus.service === next) return
+    openCodeStatus.service = next
+    openCodeStatus.changedAt = Date.now()
+    Object.assign(openCodeStatus, extra)
+    traceImport(process.env, 'opencode.status', { service: next, attempts: openCodeStatus.attempts, retryInMs: openCodeStatus.retryInMs })
+  }
+
+  function startImportRuntime(client, discovered) {
+    if (unloading || importQueue !== null) return
+    const rootConcurrency = resolveImportConcurrency(process.env, { role: 'root' });
+    const subagentConcurrency = resolveImportConcurrency(process.env, { role: 'subagent' });
+    (ctx.logger ?? console).info?.(`[opencode-native] import concurrency root=${rootConcurrency} subagents=${subagentConcurrency}`);
+    importQueue = createImportQueue({
+      initial: [...discovered.restore, ...discovered.pending],
+      logger: ctx.logger ?? console,
+      isActive: async (id) => (await loadSessionMap(undefined, process.env)).get(id)?.status === 'active',
+      concurrency: rootConcurrency,
+      importOne: async (id, { signal }) => {
+        let error = null
+        try {
+          await bootstrapOpenCodeNative(ctx, {
+            client,
+            agent: discovered.agent,
+            env: process.env,
+            logger: ctx.logger ?? console,
+            only: [id],
+            limit: 1,
+            signal,
+            isCancelled: () => unloading,
+          })
+        } catch (failure) {
+          error = failure
+        }
+        if (unloading || signal?.aborted) return
+        try {
+          const map = await loadSessionMap(undefined, process.env)
+          const mapping = map.get(id)
+          if (!mapping) return
+          const now = Date.now()
+          if (mapping.status === 'active') {
+            delete mapping.importFailures
+            delete mapping.nextImportAt
+            delete mapping.error
+          } else {
+            const failures = (Number(mapping.importFailures) || 0) + 1
+            mapping.importFailures = failures
+            mapping.nextImportAt = now + Math.min(300000, 30000 * (2 ** Math.min(3, failures - 1)))
+            if (error) mapping.error = error instanceof Error ? error.message : String(error)
+          }
+          await saveSessionMap(map, undefined, process.env)
+        } catch { /* retry loop handles it */ }
+        if (error) throw error
+      },
+    });
+    importQueue.start();
+    mirrorWorker = createMirrorWorker({
+      ctx,
+      client,
+      intervalMs: 1500,
+      childImportConcurrency: subagentConcurrency,
+    });
+    mirrorWorker.start();
+    formService = createFormService({ client, env: process.env, logger: ctx.logger ?? console, nativeBridge: nativeQuestionBridge });
+    formService.start();
+    scopedShellJobs = createScopedShellObserver({ ctx, client, env: process.env, logger: ctx.logger ?? console });
+    scopedShellJobs.start();
+    void cleanupLegacyUnownedShellJobs(ctx, ctx.logger ?? console);
+    startSessionListRepublisher();
+  }
+
+  function stopImportRuntime() {
+    if (serviceRecoveryTimer !== null) { clearInterval(serviceRecoveryTimer); serviceRecoveryTimer = null }
+    try { formService?.stop?.() } catch { /* ignore */ }
+    try { scopedShellJobs?.stop?.() } catch { /* ignore */ }
+    try { mirrorWorker?.stop?.() } catch { /* ignore */ }
+    try { importQueue?.stop?.() } catch { /* ignore */ }
+    formService = null;
+    scopedShellJobs = null;
+    mirrorWorker = null;
+    importQueue = null;
+  }
+
+  async function refreshPendingImports() {
+    if (serviceRecoveryBusy || unloading || !importQueue) return
+    serviceRecoveryBusy = true
+    try {
+      const map = await loadSessionMap(undefined, process.env)
+      const now = Date.now()
+      for (const [ocId, mapping] of map) {
+        if (!mapping || mapping.kind === 'subagent' || mapping.mirrorHidden) continue
+        if (mapping.status === 'error' || mapping.status === 'pending' || mapping.status === 'hydrating') {
+          if (Number(mapping.nextImportAt) > now) continue
+          importQueue.prioritize(ocId)
+        }
+      }
+    } catch { /* next timer tick retries */ }
+    finally { serviceRecoveryBusy = false }
+  }
+
+  async function startOpenCodeRuntime(client) {
+    if (unloading || discoveredAgent !== null) return
+    const discovered = await discoverLazyOpenCodeSessions({ ctx, client, env: process.env, logger: ctx.logger ?? console })
+    if (unloading) return
+    discoveredAgent = discovered.agent
+    setOpenCodeStatus('connected', { retryInMs: 0 })
+    openCodeStatus.attempts = 0
+    startImportRuntime(client, discovered)
+    serviceRecoveryTimer = setInterval(() => { void refreshPendingImports() }, 5000)
+    serviceRecoveryTimer.unref?.()
+    void refreshPendingImports()
+  }
+
+  async function connectOpenCodeRuntime() {
+    if (unloading || discoveredAgent !== null) return true
+    setOpenCodeStatus('starting', { retryInMs: 0 })
+    try {
+      const client = createOpenCodeClient(await readOpenCodeService())
+      if (unloading) return true
+      await startOpenCodeRuntime(client)
+      return true
+    } catch (error) {
+      if (unloading) return true
+      openCodeStatus.attempts = serviceRetryAttempt
+      const delay = retryDelayMs(serviceRetryAttempt)
+      setOpenCodeStatus('unavailable', { retryInMs: delay })
+      ctx.logger?.warn?.(`[opencode-native] OpenCode service unavailable: ${error instanceof Error ? error.message : String(error)}; retry in ${Math.round(delay / 1000)}s`)
+      scheduleServiceRetry(delay)
+      return false
+    }
+  }
+
+  const stopServiceTimers = () => {
+    if (serviceRetryTimer !== null) { clearTimeout(serviceRetryTimer); serviceRetryTimer = null }
+    if (serviceRecoveryTimer !== null) { clearInterval(serviceRecoveryTimer); serviceRecoveryTimer = null }
+  }
+
+  function scheduleServiceRetry(delay) {
+    if (unloading || serviceRetryTimer !== null) return
+    serviceRetryTimer = setTimeout(async () => {
+      serviceRetryTimer = null
+      if (unloading) return
+      serviceRetryAttempt += 1
+      openCodeStatus.attempts = serviceRetryAttempt
+      const ok = await connectOpenCodeRuntime()
+      if (ok) serviceRetryAttempt = 0
+    }, delay)
+    serviceRetryTimer.unref?.()
+  }
 
   const startSessionListRepublisher = () => {
     if (sessionListTimer !== null || unloading) return
@@ -273,77 +438,12 @@ export function apply(ctx) {
     await ensureOpenCodeAgent();
     await manager.start();
     if (process.env.DSH_OPENCODE_NATIVE_EAGER === '1') {
-    // 2) Take over existing OpenCode sessions in the background. Each finished
-    //    session persists its native DSH materialization + ACP resume record.
-    const parsedLimit = Number.parseInt(process.env.DSH_OPENCODE_NATIVE_BOOTSTRAP_LIMIT ?? '', 10);
-    // Default: materialize every discovered OpenCode root. An explicit env
-    // limit remains available for staged rollout/troubleshooting.
-    const limit = Number.isInteger(parsedLimit) && parsedLimit >= 0 ? parsedLimit : 0;
-    const rolloutOnly = process.env.DSH_OPENCODE_NATIVE_ONLY
-      ? process.env.DSH_OPENCODE_NATIVE_ONLY.split(',').map((s) => s.trim()).filter(Boolean)
-      : [];
-    const result = await bootstrapOpenCodeNative(ctx, {
-      ...(limit === 0 ? {} : { limit }),
-      ...(rolloutOnly.length > 0 ? { only: rolloutOnly } : {}),
-      isCancelled: () => unloading,
-    });
-    // Uninstalling while this bootstrap is still running must not leave a
-    // half-populated mapping behind after cleanup clears the derived sessions.
-    if (unloading) return null;
-    ctx.logger?.info?.(`[opencode-native] bootstrap discovered=${result.results.discovered} materialized=${result.results.materialized} reused=${result.results.reused} failed=${result.results.failed} deferred=${result.results.deferred}`);
-    const client = createOpenCodeClient(await readOpenCodeService());
-    // The plugin may be unloaded while readOpenCodeService() is awaiting.
-    // Re-check here so an unowned worker is never started after disposal.
-    if (unloading) return null;
-    mirrorWorker = createMirrorWorker({ ctx, client, intervalMs: 1500 });
-    mirrorWorker.start();
-    formService = createFormService({ client, env: process.env, logger: ctx.logger ?? console, nativeBridge: nativeQuestionBridge });
-    formService.start();
-    scopedShellJobs = createScopedShellObserver({ ctx, client, env: process.env, logger: ctx.logger ?? console });
-    scopedShellJobs.start();
-    void cleanupLegacyUnownedShellJobs(ctx, ctx.logger ?? console);
-    startSessionListRepublisher();
+      // Eager and lazy both use the same recoverable OpenCode connection loop:
+      // a stopped service no longer aborts plugin initialization.
+      await connectOpenCodeRuntime();
       return null;
     }
-    // Lazy startup: discover every root first so pending rows can appear
-    // immediately, then hydrate one session at a time in the background.
-    const client = createOpenCodeClient(await readOpenCodeService());
-    if (unloading) return null;
-    const discovered = await discoverLazyOpenCodeSessions({ ctx, client, env: process.env, logger: ctx.logger ?? console });
-    if (unloading) return null;
-    const rootConcurrency = resolveImportConcurrency(process.env, { role: 'root' });
-    const subagentConcurrency = resolveImportConcurrency(process.env, { role: 'subagent' });
-    (ctx.logger ?? console).info?.(`[opencode-native] import concurrency root=${rootConcurrency} subagents=${subagentConcurrency}`);
-    importQueue = createImportQueue({
-      initial: [...discovered.restore, ...discovered.pending],
-      logger: ctx.logger ?? console,
-      isActive: async (id) => (await loadSessionMap(undefined, process.env)).get(id)?.status === 'active',
-      concurrency: rootConcurrency,
-      importOne: (id, { signal }) => bootstrapOpenCodeNative(ctx, {
-        client,
-        agent: discovered.agent,
-        env: process.env,
-        logger: ctx.logger ?? console,
-        only: [id],
-        limit: 1,
-        signal,
-        isCancelled: () => unloading,
-      }),
-    });
-    importQueue.start();
-    mirrorWorker = createMirrorWorker({
-      ctx,
-      client,
-      intervalMs: 1500,
-      childImportConcurrency: subagentConcurrency,
-    });
-    mirrorWorker.start();
-    formService = createFormService({ client, env: process.env, logger: ctx.logger ?? console, nativeBridge: nativeQuestionBridge });
-    formService.start();
-    scopedShellJobs = createScopedShellObserver({ ctx, client, env: process.env, logger: ctx.logger ?? console });
-    scopedShellJobs.start();
-    void cleanupLegacyUnownedShellJobs(ctx, ctx.logger ?? console);
-    startSessionListRepublisher();
+    await connectOpenCodeRuntime();
   })().catch((error) => {
     if (unloading) return null;
     ctx.logger?.warn?.(`[opencode-native] initialization failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -407,6 +507,26 @@ export function apply(ctx) {
       }
       const jobs = scopedShellJobs?.list?.().filter((job) => job.dshSessionId === sessionId) || [];
       respond(request, response, 200, { ok: true, jobs });
+    },
+  });
+
+  const disposeStatusRoute = ctx.webServer.register({
+    kind: 'exact',
+    path: '/plugin/dsh-opencode-native/status',
+    async handler(request, response) {
+      if ((request.method || 'GET') !== 'GET') {
+        respond(request, response, 405, { ok: false, error: 'method-not-allowed' });
+        return;
+      }
+      respond(request, response, 200, {
+        ok: true,
+        opencode: {
+          service: openCodeStatus.service,
+          changedAt: openCodeStatus.changedAt,
+          retryInMs: openCodeStatus.retryInMs,
+          attempts: openCodeStatus.attempts,
+        },
+      });
     },
   });
 
@@ -760,6 +880,7 @@ export function apply(ctx) {
         /* ignore */
       }
       try { disposeIconDataRoute(); } catch { /* ignore */ }
+      try { disposeStatusRoute(); } catch { /* ignore */ }
       try { disposeJobsRoute(); } catch { /* ignore */ }
       try { disposeJobsCancelRoute(); } catch { /* ignore */ }
       try { disposeNewSessionIntentRoute(); } catch { /* ignore */ }
@@ -768,6 +889,7 @@ export function apply(ctx) {
       try { disposeFormReplyRoute(); } catch { /* ignore */ }
       try { disposeFormCancelRoute(); } catch { /* ignore */ }
       try { formService?.stop(); } catch { /* ignore */ }
+      stopServiceTimers();
       if (sessionListTimer !== null) { clearInterval(sessionListTimer); sessionListTimer = null }
       try { scopedShellJobs?.stop(); } catch { /* ignore */ }
       try { await mirrorWorker?.stopAndWait?.(); } catch { /* ignore */ }
