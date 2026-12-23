@@ -340,7 +340,11 @@ export function createMirrorWorker({
     let events = []
     try {
       const data = await ctx.sessionData.open(mapping.dshSessionId, { mode: 'read' })
-      events = typeof data.snapshotEvents === 'function' ? data.snapshotEvents() : []
+      const snapshot = typeof data.snapshotEvents === 'function' ? data.snapshotEvents() : []
+      // openRead appends synthetic interrupted closers in memory. Those are
+      // not evidence that the persisted mirror-owned turn is stale; only the
+      // stored prefix may decide whether to drop mirrorOpenTurn.
+      events = typeof data.persistedEventCount === 'number' ? snapshot.slice(0, data.persistedEventCount) : snapshot
       if (typeof data.close === 'function') await data.close()
     } catch { return false }
     const turn = mapping.mirrorOpenTurn
@@ -354,6 +358,14 @@ export function createMirrorWorker({
     // still flushing or the session was recreated) must be kept: dropping it
     // here loses the assistant step forever and opens empty replacement turns.
     if (!sawEnd) return false
+    // The read-side sessionData snapshot can lag or disagree with the live
+    // Session about an open turn. If the live session still has this exact
+    // turn open, keep the mirror mapping: deleting it makes nativeOpen stay
+    // true while mirrorOpenTurn is gone, so every later tick yields forever.
+    if (liveOpenTurnNumber(mapping.dshSessionId) === turn) {
+      traceImport(env, 'mirror.recover.keep-live-open', { ocId: mapping.openCodeSessionId, dshId: mapping.dshSessionId, turn })
+      return false
+    }
     const seen = Array.isArray(mapping.mirrorOpenSeen) ? mapping.mirrorOpenSeen.filter((id) => typeof id === 'string' && id.length > 0) : []
     if (seen.length > 0) mapping.lastMirroredMessageId = seen[seen.length - 1]
     delete mapping.mirrorOpenTurn
@@ -409,17 +421,21 @@ export function createMirrorWorker({
       }
     }
     if (openTurn <= 0) return null
-    return { openTurn, step: step > 0 ? step : 1, stepOpen, startedAt }
+    return { openTurn, step: step > 0 ? step : 1, stepOpen, startedAt, bare: !sawStep }
   }
 
   async function adoptOpenExternalTurn(mapping, dshSessionId, recent) {
     if (Number.isInteger(mapping.mirrorOpenTurn) || typeof ctx?.sessionData?.open !== 'function') return false
     const agents = typeof ctx?.get === 'function' ? ctx.get('agents') : ctx?.agents
-    // A live DSH Agent owns its turn; only an unowned native turn can be an
-    // orphaned OpenCode-originated mirror turn whose mapping was lost.
-    if (agents?.get?.(dshSessionId) !== undefined) return false
     const open = await inspectNativeOpenTurn(dshSessionId)
     if (!open) return false
+    // A live DSH Agent owns its own turn. It is safe to adopt only a bare
+    // mirror-opened turn when that Agent is idle: DSH writes step/user content
+    // synchronously at turn start, while mirror synthetic wakes are turn/start
+    // only. Without this an idle Agent plus a lost mapping leaves the native
+    // turn open forever and the mirror yields on every tick.
+    const liveAgent = agents?.get?.(dshSessionId)
+    if (liveAgent !== undefined && !(liveAgent?.phase?.kind === 'idle' && open.bare === true)) return false
     const chronological = Array.isArray(recent) ? recent.slice().reverse() : []
     let cursor = null
     for (const message of chronological.reverse()) {
@@ -455,6 +471,21 @@ export function createMirrorWorker({
       else if (event.type === 'turn/end') open = false
     }
     return open
+  }
+
+  function liveOpenTurnNumber(dshSessionId) {
+    let session = null
+    try { session = ctx?.sessions?.get?.(dshSessionId) ?? null } catch { session = null }
+    if (!session || typeof session.snapshotEvents !== 'function') return 0
+    let events = []
+    try { events = session.snapshotEvents() } catch { return 0 }
+    let openTurn = 0
+    for (const event of events) {
+      if (!event || !event.data || typeof event.data.turn !== 'number') continue
+      if (event.type === 'turn/start') openTurn = event.data.turn
+      else if (event.type === 'turn/end' && event.data.turn === openTurn) openTurn = 0
+    }
+    return openTurn
   }
 
   async function flushPendingSubagentCatalogs(map) {
@@ -730,6 +761,14 @@ export function createMirrorWorker({
           if (!runningBackground) continue
         }
         traceImport(env, 'mirror.mapping.enter', { ocId, dshId: mapping.dshSessionId, status: mapping.status, mirrorHidden: Boolean(mapping.mirrorHidden), mirrorOpenTurn: mapping.mirrorOpenTurn ?? null, skipDsh: skipDshTurn.has(mapping.dshSessionId) })
+        const liveAtEntry = Boolean(ctx?.sessions?.get?.(mapping.dshSessionId))
+        if (Number.isInteger(mapping.mirrorOpenTurn) && !liveAtEntry) {
+          // Opening a cold Session through sessionData.open(mode:'write')
+          // persists synthetic interrupted closers for an existing open turn.
+          // Never write into a cold open mirror turn; wait for DSH to attach.
+          traceImport(env, 'mirror.open-turn.wait-live', { ocId, dshId: mapping.dshSessionId, mirrorOpenTurn: mapping.mirrorOpenTurn })
+          continue
+        }
         if (await recoverStaleOpenTurn(mapping)) {
           dirty = true
           logger.warn?.(`[opencode-native] dropped stale open mirror turn for ${ocId}`)
@@ -786,7 +825,7 @@ export function createMirrorWorker({
           // while the HTTP request was in flight. Writing then would collide
           // on the same native turn number.
           if (!mirrorAllowed()) continue
-          if (!Number.isInteger(mapping.mirrorOpenTurn) && dshAgent === null) {
+          if (!Number.isInteger(mapping.mirrorOpenTurn) && (dshAgent === null || dshAgent?.phase?.kind === 'idle')) {
             const adopted = await adoptOpenExternalTurn(mapping, dshId, recent)
             traceImport(env, 'mirror.adopt-attempt', { ocId, dshId, adopted })
             if (adopted) dirty = true
@@ -894,7 +933,12 @@ export function createMirrorWorker({
             // turn or its explicit open-turn path; opening a bare user turn here
             // leaves an empty native turn that DSH later marks as interrupted.
             const hasAssistant = Array.isArray(fresh) && fresh.some((message) => message && message.type === 'assistant' && Boolean(message.finish || (message.time && message.time.completed)))
-            if (starter && (starter.type === 'synthetic' || !hasAssistant)) {
+            // A cold Session opened with mode:'write' auto-closes any existing
+            // open turn as interrupted. Only stream an open native turn while
+            // DSH has this Session live; a cold external turn is written once
+            // as a completed turn after OpenCode reaches a settled boundary.
+            const liveForOpenTurn = Boolean(ctx?.sessions?.get?.(dshId))
+            if (starter && (starter.type === 'synthetic' || !hasAssistant) && liveForOpenTurn) {
               const syntheticWake = starter.type === 'synthetic'
               if (syntheticWake) {
                 const completedId = backgroundJobIdOf(starter)
@@ -913,6 +957,8 @@ export function createMirrorWorker({
                 dirty = true
                 logger.info?.(`[opencode-native] opened live mirrored ${syntheticWake ? 'background continuation' : 'turn'} ${turn} ${ocId} -> ${dshId}`)
               }
+            } else if (starter && !liveForOpenTurn) {
+              traceImport(env, 'mirror.cold.wait-turn-complete', { ocId, dshId })
             }
           }
         } catch (error) {

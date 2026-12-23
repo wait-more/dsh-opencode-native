@@ -256,7 +256,23 @@ export async function bootstrapOpenCodeNative(ctx, options = {}) {
       const latest = await loadSessionMap(options.mapFile, env)
       for (const openCodeSessionId of touched) {
         const current = map.get(openCodeSessionId)
-        if (current) latest.set(openCodeSessionId, current)
+        if (current) {
+          const latestEntry = latest.get(openCodeSessionId)
+          // A mirror tick may have advanced the cursor or opened a turn after
+          // this bootstrap downloaded its snapshot. Do not replace those
+          // fields with stale local state (that lost mirrorOpenTurn and made
+          // the mirror yield on the orphaned native turn forever).
+          if (latestEntry && latestEntry.status === 'active' && latestEntry.lastMirroredMessageId) {
+            const merged = { ...current }
+            for (const field of ['lastMirroredMessageId', 'lastMirroredAt', 'mirrorOpenTurn', 'mirrorOpenStep', 'mirrorStepOpen', 'mirrorOpenSeen', 'mirrorBackgroundJobs']) {
+              if (latestEntry[field] !== undefined) merged[field] = latestEntry[field]
+              else delete merged[field]
+            }
+            latest.set(openCodeSessionId, merged)
+          } else {
+            latest.set(openCodeSessionId, current)
+          }
+        }
       }
       await saveSessionMap(latest, options.mapFile, env)
       const latestRecords = await loadSessionRecords()

@@ -33,7 +33,7 @@ import { loadSessionMap, saveSessionMap } from './opencode/session-map.js';
 import { setNewSessionIntent } from './opencode/new-session.js';
 import { cleanupAllNativeMirrors, hideAllNativeMirrors } from './opencode/deletion.js';
 import { classifyBundleUnload, isHostShuttingDown, waitForBundleRemoval } from './opencode/unload.js';
-import { discoverLazyOpenCodeSessions, createImportQueue } from './opencode/lazy-import.js';
+import { discoverLazyOpenCodeSessions, createImportQueue, dueImportRetries } from './opencode/lazy-import.js';
 import { withSessionMapLock } from './opencode/map-lock.js';
 import { resolveImportConcurrency } from './opencode/concurrency.js';
 import { createFormService, FormServiceError } from './opencode/forms.js';
@@ -356,13 +356,10 @@ export function apply(ctx) {
     try {
       const map = await loadSessionMap(undefined, process.env)
       const now = Date.now()
-      for (const [ocId, mapping] of map) {
-        if (!mapping || mapping.kind === 'subagent' || mapping.mirrorHidden) continue
-        if (mapping.status === 'error' || mapping.status === 'pending' || mapping.status === 'hydrating') {
-          if (Number(mapping.nextImportAt) > now) continue
-          importQueue.prioritize(ocId)
-        }
-      }
+      // Only re-enqueue work that reached its retry deadline. Fresh hydrating
+      // entries are already in the initial queue; prioritize() for them every
+      // 5s aborts the active fetch and makes hydrating sessions livelock.
+      for (const ocId of dueImportRetries(map, now)) importQueue.enqueue(ocId)
     } catch { /* next timer tick retries */ }
     finally { serviceRecoveryBusy = false }
   }

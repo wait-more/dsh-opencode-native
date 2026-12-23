@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { openCodeAgentRecord } from '../../src/opencode/bootstrap.js'
-import { discoverLazyOpenCodeSessions, createImportQueue } from '../../src/opencode/lazy-import.js'
+import { discoverLazyOpenCodeSessions, createImportQueue, dueImportRetries } from '../../src/opencode/lazy-import.js'
 import { resolveImportConcurrency } from '../../src/opencode/concurrency.js'
 import { loadSessionMap, saveSessionMap, dshSessionIdFor } from '../../src/opencode/session-map.js'
 
@@ -87,6 +87,57 @@ test('priority import aborts a fetch in progress and runs the clicked session ne
     assert.equal(queue.current, null)
     assert.deepEqual(queue.pending, [])
   } finally { queue.stop() }
+})
+
+test('retry enqueue does not abort the active import and starts an idle queue', async () => {
+  const started = []
+  const signals = new Map()
+  const resolvers = new Map()
+  const importOne = (id, { signal }) => new Promise((resolve) => {
+    started.push(id)
+    signals.set(id, signal)
+    resolvers.set(id, resolve)
+  })
+  const queue = createImportQueue({ initial: ['a'], importOne, isActive: async () => false, logger: { warn() {} } })
+  try {
+    queue.start()
+    await tick()
+    assert.deepEqual(started, ['a'])
+    assert.equal(queue.enqueue('b'), true)
+    assert.equal(queue.enqueue('b'), false)
+    assert.equal(signals.get('a').aborted, false)
+    assert.deepEqual(started, ['a'])
+    resolvers.get('a')()
+    await tick()
+    await tick()
+    assert.deepEqual(started, ['a', 'b'])
+    assert.equal(signals.get('b').aborted, false)
+    resolvers.get('b')()
+    await tick()
+    await tick()
+    assert.equal(queue.current, null)
+    assert.equal(queue.enqueue('c'), true)
+    await tick()
+    assert.deepEqual(started, ['a', 'b', 'c'])
+    resolvers.get('c')()
+    await queue.drain()
+    assert.equal(queue.current, null)
+  } finally { queue.stop() }
+})
+
+test('import retry selection only returns failed entries whose backoff deadline is due', () => {
+  const now = 1_000
+  const map = new Map([
+    ['fresh', { status: 'hydrating', nextImportAt: undefined }],
+    ['future', { status: 'hydrating', nextImportAt: 1_500 }],
+    ['due', { status: 'hydrating', nextImportAt: 900 }],
+    ['errorDue', { status: 'error', nextImportAt: 1_000 }],
+    ['pendingNoRetry', { status: 'pending' }],
+    ['active', { status: 'active', nextImportAt: 1 }],
+    ['subagent', { status: 'hydrating', kind: 'subagent', nextImportAt: 1 }],
+    ['hidden', { status: 'hydrating', mirrorHidden: true, nextImportAt: 1 }],
+  ])
+  assert.deepEqual(dueImportRetries(map, now), ['due', 'errorDue'])
 })
 
 test('bounded concurrent hydration runs multiple roots without exceeding the configured limit', async () => {

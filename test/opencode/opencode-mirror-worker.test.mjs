@@ -20,7 +20,7 @@ test('mirror worker appends settled external messages and advances durable curso
     ]
     const appended = []
     const worker = createMirrorWorker({
-      ctx: { logger: { info() {}, warn() {} } }, env,
+      ctx: { logger: { info() {}, warn() {} }, sessions: { get: () => ({ snapshotEvents: () => [] }) } }, env,
       client: { async getRecentMessages() { return recent } },
       append: async (_ctx, dshId, messages) => { appended.push({ dshId, ids: messages.map((m) => m.id) }) },
     })
@@ -42,7 +42,7 @@ test('DSH-originated ACP turn advances cursor without mirroring its own messages
     await saveSessionMap(new Map([[oc, { openCodeSessionId: oc, dshSessionId: 'dsh-own', agentId: 'opencode', cwd: 'C:\\w', status: 'active', lastMirroredMessageId: 'old' }]]), undefined, env)
     let appended = 0
     const worker = createMirrorWorker({
-      ctx: { logger: { info() {}, warn() {} } }, env,
+      ctx: { logger: { info() {}, warn() {} }, sessions: { get: () => ({ snapshotEvents: () => [] }) } }, env,
       client: { async getRecentMessages() { return [{ id: 'own-new', type: 'idle', time: { created: 99 } }, { id: 'old', type: 'idle' }] } },
       append: async () => { appended += 1 },
     })
@@ -72,7 +72,7 @@ test('long external turn opens live with user message, then closes once with agg
     let recent = [streaming, user, oldIdle]
     const events = []
     const worker = createMirrorWorker({
-      ctx: { logger: { info() {}, warn() {} } }, env,
+      ctx: { logger: { info() {}, warn() {} }, sessions: { get: () => ({ snapshotEvents: () => [] }) } }, env,
       client: { async getRecentMessages() { return recent } },
       append: async () => { events.push('complete') },
       openTurn: async (_ctx, _id, message) => { events.push('open:' + message.id); return 5 },
@@ -125,7 +125,7 @@ test('DSH-originated turn uses exact idle cursor so a later background wake is n
     const recent = [wakeTool, wake, ownIdle, oldIdle]
     const events = []
     const worker = createMirrorWorker({
-      ctx: { logger: { info() {}, warn() {} } }, env,
+      ctx: { logger: { info() {}, warn() {} }, sessions: { get: () => ({ snapshotEvents: () => [] }) } }, env,
       client: { async getRecentMessages() { return recent } },
       append: async () => { events.push('complete') },
       openTurn: async (_ctx, _id, message) => { events.push('open:' + message.type); return 9 },
@@ -162,7 +162,7 @@ test('external live turn launching background job carries pending id to final st
     let recent = [user, oldIdle]
     const events = []
     const worker = createMirrorWorker({
-      ctx: { logger: { info() {}, warn() {} } }, env,
+      ctx: { logger: { info() {}, warn() {} }, sessions: { get: () => ({ snapshotEvents: () => [] }) } }, env,
       client: { async getRecentMessages() { return recent } },
       append: async () => { events.push('complete') },
       openTurn: async (_ctx, _id, message) => { events.push('open:' + message.type); return message.type === 'synthetic' ? 8 : 7 },
@@ -330,6 +330,94 @@ test('mirror worker adopts an unowned orphaned OpenCode turn and streams its ass
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
+test('idle live agent adopts a bare orphaned mirror turn instead of yielding forever', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-adopt-idle-'))
+  const env = { ...process.env, DSH_HOME: dir }
+  try {
+    const oc = 'ses_adopt_idle'
+    const dshId = 'dsh-adopt-idle'
+    await saveSessionMap(new Map([[oc, { openCodeSessionId: oc, dshSessionId: dshId, agentId: 'opencode', cwd: 'C:\\w', status: 'active', lastMirroredMessageId: 'old' }]]), undefined, env)
+    const nativeEvents = [
+      { type: 'turn/start', data: { turn: 12 }, time: 45 },
+    ]
+    const liveSession = { snapshotEvents: () => nativeEvents }
+    const recent = [
+      { id: 'idle', type: 'idle', time: { created: 70 }, outcome: 'succeeded' },
+      { id: 'assistant', type: 'assistant', finish: 'stop', time: { created: 65, completed: 69 }, content: [{ type: 'text', text: '模型回复' }] },
+      { id: 'user', type: 'synthetic', time: { created: 40 } },
+      { id: 'old', type: 'idle', time: { created: 10 } },
+    ]
+    const appended = []
+    const worker = createMirrorWorker({
+      ctx: {
+        logger: { info() {}, warn() {} },
+        agents: { get: (id) => id === dshId ? { phase: { kind: 'idle' } } : undefined },
+        sessions: { get: (id) => id === dshId ? liveSession : null },
+        sessionData: { async open() { return { snapshotEvents: () => nativeEvents, async close() {} } } },
+      },
+      env,
+      client: { async getRecentMessages() { return recent } },
+      appendStep: async (_ctx, _id, message, opts) => {
+        appended.push({ id: message.id, turn: opts.turn, step: opts.step, stepOpen: opts.stepOpen })
+        if (message.finish === 'stop') {
+          nativeEvents.push({ type: 'step/end', data: { turn: opts.turn, step: opts.step }, time: 69 })
+          nativeEvents.push({ type: 'turn/end', data: { turn: opts.turn }, time: 69 })
+        }
+        return message.finish === 'stop'
+      },
+    })
+    await worker.tick()
+    assert.deepEqual(appended, [{ id: 'assistant', turn: 12, step: 1, stepOpen: false }])
+    const saved = (await loadSessionMap(undefined, env)).get(oc)
+    assert.equal(saved.mirrorOpenTurn, undefined)
+    assert.equal(saved.lastMirroredMessageId, 'assistant')
+    worker.stop()
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('stale-turn recovery keeps the mirror mapping when the live session still has that turn open', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-live-open-'))
+  const env = { ...process.env, DSH_HOME: dir }
+  try {
+    const oc = 'ses_live_open'
+    const dshId = 'dsh-live-open'
+    await saveSessionMap(new Map([[oc, { openCodeSessionId: oc, dshSessionId: dshId, agentId: 'opencode', cwd: 'C:\\w', status: 'active', lastMirroredMessageId: 'old', mirrorOpenTurn: 7, mirrorOpenStep: 1, mirrorStepOpen: false }]]), undefined, env)
+    const liveNativeEvents = [{ type: 'turn/start', data: { turn: 7 }, time: 45 }]
+    const readNativeEvents = [...liveNativeEvents, { type: 'turn/end', data: { turn: 7 }, time: 50 }]
+    const liveSession = { snapshotEvents: () => liveNativeEvents }
+    const recent = [
+      { id: 'idle', type: 'idle', time: { created: 70 }, outcome: 'succeeded' },
+      { id: 'assistant', type: 'assistant', finish: 'stop', time: { created: 65, completed: 69 }, content: [{ type: 'text', text: '模型回复' }] },
+      { id: 'old', type: 'idle', time: { created: 10 } },
+    ]
+    const appended = []
+    const worker = createMirrorWorker({
+      ctx: {
+        logger: { info() {}, warn() {} },
+        agents: { get: (id) => id === dshId ? { phase: { kind: 'idle' } } : undefined },
+        sessions: { get: (id) => id === dshId ? liveSession : null },
+        sessionData: { async open() { return { snapshotEvents: () => readNativeEvents, async close() {} } } },
+      },
+      env,
+      client: { async getRecentMessages() { return recent } },
+      appendStep: async (_ctx, _id, message, opts) => {
+        appended.push({ id: message.id, turn: opts.turn, step: opts.step, stepOpen: opts.stepOpen })
+        if (message.finish === 'stop') {
+          liveNativeEvents.push({ type: 'step/end', data: { turn: opts.turn, step: opts.step }, time: 69 })
+          liveNativeEvents.push({ type: 'turn/end', data: { turn: opts.turn }, time: 69 })
+        }
+        return message.finish === 'stop'
+      },
+    })
+    await worker.tick()
+    assert.deepEqual(appended, [{ id: 'assistant', turn: 7, step: 1, stepOpen: false }])
+    const saved = (await loadSessionMap(undefined, env)).get(oc)
+    assert.equal(saved.mirrorOpenTurn, undefined)
+    assert.equal(saved.lastMirroredMessageId, 'assistant')
+    worker.stop()
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
 test('mirror worker full-resyncs assistant messages when the cursor leaves the recent window', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'oc-native-resync-'))
   const env = { ...process.env, DSH_HOME: dir }
@@ -343,7 +431,7 @@ test('mirror worker full-resyncs assistant messages when the cursor leaves the r
     const recent = [idle, assistant, { id: 'user', type: 'user', time: { created: 50 } }]
     const appended = []
     const worker = createMirrorWorker({
-      ctx: { logger: { info() {}, warn() {} }, sessions: { get: () => null } },
+      ctx: { logger: { info() {}, warn() {} }, sessions: { get: () => ({ snapshotEvents: () => [] }) } },
       env,
       client: {
         async getRecentMessages() { return recent },
@@ -360,6 +448,48 @@ test('mirror worker full-resyncs assistant messages when the cursor leaves the r
     let saved = (await loadSessionMap(undefined, env)).get(oc)
     assert.equal(saved.mirrorOpenTurn, undefined)
     assert.equal(saved.lastMirroredMessageId, 'idle')
+    worker.stop()
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('cold session defers external streaming until the turn settles and writes one closed turn', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-cold-turn-'))
+  const env = { ...process.env, DSH_HOME: dir }
+  try {
+    const oc = 'ses_cold'
+    await saveSessionMap(new Map([[oc, { openCodeSessionId: oc, dshSessionId: 'dsh-cold', agentId: 'opencode', cwd: 'C:\\w', status: 'active', lastMirroredMessageId: 'old' }]]), undefined, env)
+    const oldIdle = { id: 'old', type: 'idle', time: { created: 1 } }
+    const user = { id: 'u-cold', type: 'user', time: { created: 10 }, text: 'shot1出现了2个陆迟啊？' }
+    const streaming = { id: 'a-cold', type: 'assistant', time: { created: 30 }, finish: 'tool-calls' }
+    const assistantDone = { id: 'a-cold', type: 'assistant', time: { created: 30, completed: 35 }, finish: 'stop', content: [{ type: 'text', text: '已修正' }] }
+    const doneIdle = { id: 'idle-cold', type: 'idle', time: { created: 40 }, outcome: 'succeeded' }
+    let recent = [user, oldIdle]
+    let opened = 0
+    let steps = 0
+    const appended = []
+    const worker = createMirrorWorker({
+      ctx: { logger: { info() {}, warn() {} }, sessions: { get: () => null } }, env,
+      client: { async getRecentMessages() { return recent } },
+      append: async (_ctx, _id, messages) => { appended.push(messages.map((message) => message.id)); return messages.length },
+      openTurn: async () => { opened += 1; return 10 },
+      appendStep: async () => { steps += 1; return true },
+    })
+    await worker.tick()
+    recent = [streaming, user, oldIdle]
+    await worker.tick()
+    assert.equal(opened, 0)
+    assert.equal(steps, 0)
+    assert.deepEqual(appended, [])
+    let saved = (await loadSessionMap(undefined, env)).get(oc)
+    assert.equal(saved.mirrorOpenTurn, undefined)
+    assert.equal(saved.lastMirroredMessageId, 'old')
+    recent = [doneIdle, assistantDone, user, oldIdle]
+    await worker.tick()
+    assert.equal(opened, 0)
+    assert.deepEqual(appended, [['u-cold', 'a-cold', 'idle-cold']])
+    saved = (await loadSessionMap(undefined, env)).get(oc)
+    assert.equal(saved.mirrorOpenTurn, undefined)
+    assert.equal(saved.lastMirroredMessageId, 'idle-cold')
     worker.stop()
   } finally { await rm(dir, { recursive: true, force: true }) }
 })

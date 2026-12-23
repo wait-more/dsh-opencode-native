@@ -4,6 +4,19 @@ import { ensureOpenCodeAgent, sessionDirExists } from './bootstrap.js'
 import { createOpenCodeClient, openCodeSessionSummary, readOpenCodeService } from './source.js'
 import { mergeDiscovered, loadSessionMap, saveSessionMap } from './session-map.js'
 
+/** Map entries that failed/were deferred and have reached their retry deadline. */
+export function dueImportRetries(map, now = Date.now()) {
+  const ids = []
+  for (const [ocId, mapping] of map) {
+    if (!mapping || mapping.kind === 'subagent' || mapping.mirrorHidden) continue
+    if (mapping.status !== 'error' && mapping.status !== 'pending' && mapping.status !== 'hydrating') continue
+    const retryAt = Number(mapping.nextImportAt)
+    if (!Number.isFinite(retryAt) || retryAt > now) continue
+    ids.push(ocId)
+  }
+  return ids
+}
+
 /**
  * Discover roots quickly and persist lightweight placeholder mappings. No
  * history is downloaded here: sessions without a native DSH materialization
@@ -65,6 +78,14 @@ export function createImportQueue({ initial = [], importOne, isActive, logger = 
     return { queued: true, current: false }
   }
 
+  /** Add work without preempting an in-flight import. */
+  function enqueue(id) {
+    if (stopped || active.has(id) || pending.includes(id)) return false
+    pending.push(id)
+    if (!running) start()
+    return true
+  }
+
   async function worker() {
     while (!stopped) {
       const id = pending.shift()
@@ -108,6 +129,7 @@ export function createImportQueue({ initial = [], importOne, isActive, logger = 
 
   return {
     prioritize,
+    enqueue,
     start,
     stop,
     async drain() {
