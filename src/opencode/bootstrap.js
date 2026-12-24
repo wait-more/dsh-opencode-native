@@ -274,7 +274,7 @@ export async function bootstrapOpenCodeNative(ctx, options = {}) {
           }
         }
       }
-      await saveSessionMap(latest, options.mapFile, env)
+      await saveSessionMap(latest, options.mapFile, env, options.writeOptions)
       const latestRecords = await loadSessionRecords()
       for (const openCodeSessionId of touched) {
         const current = map.get(openCodeSessionId)
@@ -282,7 +282,7 @@ export async function bootstrapOpenCodeNative(ctx, options = {}) {
         const record = acpRecords.get(current.dshSessionId)
         if (record) latestRecords.set(current.dshSessionId, record)
       }
-      await saveSessionRecords(latestRecords)
+      await saveSessionRecords(latestRecords, options.acpWriteOptions)
     }
     if (options.mapLockHeld === true) await commit()
     else await withSessionMapLock(commit)

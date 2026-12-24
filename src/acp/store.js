@@ -6,9 +6,10 @@
  * this bundle. Writes are serialized by the manager and published by rename.
  */
 
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
+import { writeJsonAtomic } from '../util/atomic-json.js';
 
 const CONFIG_FILE = 'config.json';
 const REGISTRY_FILE = 'registry.json';
@@ -51,11 +52,8 @@ export async function readJsonFile(path, fallback) {
   }
 }
 
-export async function writeJsonFile(path, value) {
-  await mkdir(acpDataDir(), { recursive: true });
-  const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
-  await rename(temporary, path);
+export async function writeJsonFile(path, value, options) {
+  return writeJsonAtomic(path, value, options);
 }
 
 function text(value) {
@@ -180,12 +178,20 @@ export function normalizeSessionRecord(value, key) {
   return { acpSessionId, agentId, snapshotKey, cwd, ...(method === null ? {} : { method }), updatedAt };
 }
 
-/** Missing or corrupt files degrade to "no resumable sessions". */
+/**
+ * Missing is an empty map. Unreadable/corrupt storage is an error: silently
+ * replacing it with an empty map lets the next save erase resumable sessions.
+ * Legacy or malformed rows are skipped as before; valid siblings remain usable.
+ */
 export async function loadSessionRecords() {
-  const raw = await readJsonFile(sessionStorePath(), null).catch(() => null);
+  const path = sessionStorePath();
+  const raw = await readJsonFile(path, null);
   const records = new Map();
-  const sessions = raw && typeof raw === 'object' && raw.sessions !== null && typeof raw.sessions === 'object' ? raw.sessions : null;
-  if (sessions === null) return records;
+  if (raw === null) return records;
+  if (typeof raw !== 'object' || Array.isArray(raw) || !raw.sessions || typeof raw.sessions !== 'object' || Array.isArray(raw.sessions)) {
+    throw Object.assign(new Error(`ACP session store ${path} has an invalid shape; original bytes left untouched`), { code: 'ERR_ACP_SESSION_STORE_READ', path });
+  }
+  const sessions = raw.sessions;
   for (const [key, value] of Object.entries(sessions)) {
     const record = normalizeSessionRecord(value, key);
     if (record !== null) records.set(key, record);
@@ -193,11 +199,11 @@ export async function loadSessionRecords() {
   return records;
 }
 
-export async function saveSessionRecords(records) {
+export async function saveSessionRecords(records, options) {
   const entries = [...records.entries()].sort((left, right) => right[1].updatedAt - left[1].updatedAt).slice(0, MAX_SESSION_RECORDS);
   const sessions = {};
   for (const [key, record] of entries) sessions[key] = record;
-  await writeJsonFile(sessionStorePath(), { version: SESSION_VERSION, sessions });
+  await writeJsonFile(sessionStorePath(), { version: SESSION_VERSION, sessions }, options);
 }
 
 /**

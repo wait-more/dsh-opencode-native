@@ -6,9 +6,10 @@
  */
 
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { writeJsonAtomic, writeTextAtomic } from '../util/atomic-json.js';
 
 export const SESSION_MAP_VERSION = 1
 
@@ -56,6 +57,10 @@ export function normalizeMapping(value) {
   const mirrorOpenSeen = Array.isArray(value.mirrorOpenSeen) ? value.mirrorOpenSeen.filter((id) => typeof id === 'string').slice(-500) : []
   const mirrorBackgroundJobs = Array.isArray(value.mirrorBackgroundJobs) ? value.mirrorBackgroundJobs.filter((id) => typeof id === 'string' && id.length > 0).slice(-50) : []
   const mirrorHidden = value.mirrorHidden === true
+  const importFailures = Number.isInteger(value.importFailures) && value.importFailures > 0 ? Math.min(value.importFailures, 1_000_000) : 0
+  const retryAt = value.nextImportAt
+  const nextImportAt = (typeof retryAt === 'number' || typeof retryAt === 'string') && retryAt !== '' && Number.isFinite(Number(retryAt)) && Number(retryAt) >= 0 ? Number(retryAt) : 0
+  const retryPriority = typeof value.importPriority === 'number' && Number.isFinite(value.importPriority) ? value.importPriority : 0
   return {
     openCodeSessionId,
     acpSessionId,
@@ -80,6 +85,10 @@ export function normalizeMapping(value) {
     ...(mirrorOpenSeen.length > 0 ? { mirrorOpenSeen } : {}),
     ...(mirrorBackgroundJobs.length > 0 ? { mirrorBackgroundJobs } : {}),
     ...(mirrorHidden ? { mirrorHidden: true } : {}),
+    ...(importFailures > 0 ? { importFailures } : {}),
+    ...(nextImportAt > 0 ? { nextImportAt } : {}),
+    ...(retryPriority > 0 ? { importPriority: retryPriority } : {}),
+    ...(Number.isInteger(value.mirrorRevision) && value.mirrorRevision > 0 ? { mirrorRevision: value.mirrorRevision } : {}),
   }
 }
 
@@ -91,26 +100,46 @@ export async function loadSessionMap(path, env = process.env) {
     throw error
   }
   let parsed
-  try { parsed = JSON.parse(raw) } catch { return new Map() }
+  try {
+    parsed = JSON.parse(raw)
+  } catch (cause) {
+    // An empty map here would make the next successful save overwrite an
+    // unreadable document. Keep the original bytes intact and make the
+    // failure visible to callers instead of guessing that it is empty.
+    throw new SessionMapReadError(file, cause)
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+      || !parsed.sessions || typeof parsed.sessions !== 'object' || Array.isArray(parsed.sessions)) {
+    throw new SessionMapReadError(file, new TypeError('session map is not a versioned session object'))
+  }
   const result = new Map()
-  const sessions = parsed && typeof parsed === 'object' && parsed.sessions && typeof parsed.sessions === 'object' ? parsed.sessions : {}
-  for (const value of Object.values(sessions)) {
+  for (const [key, value] of Object.entries(parsed.sessions)) {
     const record = normalizeMapping(value)
-    if (record) result.set(record.openCodeSessionId, record)
+    if (!record || record.openCodeSessionId !== key) {
+      throw new SessionMapReadError(file, new TypeError(`invalid session mapping ${JSON.stringify(key)}`))
+    }
+    result.set(record.openCodeSessionId, record)
   }
   return result
 }
 
-export async function saveSessionMap(records, path, env = process.env) {
+/** An existing map could not be decoded. Its bytes are never auto-repaired. */
+export class SessionMapReadError extends Error {
+  constructor(path, cause) {
+    super(`session map ${path} is unreadable; original bytes left untouched: ${cause instanceof Error ? cause.message : String(cause)}`, { cause })
+    this.name = 'SessionMapReadError'
+    this.code = 'ERR_OPENCODE_NATIVE_MAP_READ'
+    this.path = path
+  }
+}
+
+export async function saveSessionMap(records, path, env = process.env, options = {}) {
   const file = path ?? mapPath(env)
-  await mkdir(dirname(file), { recursive: true })
   const sessions = {}
   for (const record of [...records.values()].map(normalizeMapping).filter(Boolean).sort((a, b) => String(a.openCodeSessionId).localeCompare(String(b.openCodeSessionId)))) {
     sessions[record.openCodeSessionId] = record
   }
-  const temporary = `${file}.${process.pid}.${Date.now()}.tmp`
-  await writeFile(temporary, JSON.stringify({ version: SESSION_MAP_VERSION, sessions }, null, 2) + '\n', 'utf8')
-  await rename(temporary, file)
+  return writeTextAtomic(file, JSON.stringify({ version: SESSION_MAP_VERSION, sessions }, null, 2) + '\n', options)
 }
 
 export function mergeDiscovered(previous, summaries, { updatedAt = Date.now() } = {}) {
@@ -118,6 +147,9 @@ export function mergeDiscovered(previous, summaries, { updatedAt = Date.now() } 
   for (const summary of summaries) {
     if (!summary || !text(summary.openCodeSessionId)) continue
     const old = next.get(summary.openCodeSessionId)
+    // Carry every durable lifecycle field (including retry state, subagent
+    // catalog/parent links and import priority). A fresh discovery may only
+    // refresh discovery-owned fields; it must not erase in-flight progress.
     const record = normalizeMapping({
       ...(old ?? {}),
       openCodeSessionId: summary.openCodeSessionId,
@@ -128,16 +160,6 @@ export function mergeDiscovered(previous, summaries, { updatedAt = Date.now() } 
       createdAt: summary.createdAt ?? old?.createdAt ?? null,
       updatedAt: summary.updatedAt ?? updatedAt,
       status: old?.status ?? 'pending',
-      ...(old?.agentId ? { agentId: old.agentId } : {}),
-      ...(old?.error ? { error: old.error } : {}),
-      ...(old?.lastMirroredMessageId ? { lastMirroredMessageId: old.lastMirroredMessageId } : {}),
-      ...(old?.lastMirroredAt ? { lastMirroredAt: old.lastMirroredAt } : {}),
-      ...(old?.mirrorOpenTurn ? { mirrorOpenTurn: old.mirrorOpenTurn } : {}),
-      ...(old?.mirrorOpenStep ? { mirrorOpenStep: old.mirrorOpenStep } : {}),
-      ...(old?.mirrorStepOpen ? { mirrorStepOpen: true } : {}),
-      ...(old?.mirrorOpenSeen ? { mirrorOpenSeen: old.mirrorOpenSeen } : {}),
-      ...(old?.mirrorBackgroundJobs ? { mirrorBackgroundJobs: old.mirrorBackgroundJobs } : {}),
-      ...(old?.mirrorHidden ? { mirrorHidden: true } : {}),
     })
     if (record) next.set(record.openCodeSessionId, record)
   }

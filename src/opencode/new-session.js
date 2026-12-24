@@ -8,9 +8,11 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { dataDir, loadSessionMap, saveSessionMap, normalizeMapping, acpRecordFor } from './session-map.js'
+import { withSessionMapLock } from './map-lock.js'
+import { isAtomicWriteError, writeTextAtomic } from '../util/atomic-json.js'
 import { readOpenCodeService, createOpenCodeClient } from './source.js'
 import { OPEN_CODE_PROVIDER } from './bootstrap.js'
 
@@ -53,28 +55,28 @@ function normalizeState(raw) {
 }
 
 export async function readNewSessionState(env = process.env) {
+  const file = newSessionStatePath(env)
   try {
     return normalizeState(JSON.parse(await readFile(newSessionStatePath(env), 'utf8')))
   } catch (error) {
     if (error && error.code === 'ENOENT') return normalizeState(null)
-    if (error instanceof SyntaxError) return normalizeState(null)
+    if (error instanceof SyntaxError) {
+      throw Object.assign(new Error(`new-session state ${file} is unreadable; original bytes left untouched: ${error.message}`, { cause: error }), { code: 'ERR_OPENCODE_NATIVE_NEW_SESSION_READ', path: file })
+    }
     throw error
   }
 }
 
-async function writeState(state, env) {
+async function writeState(state, env, options) {
   const file = newSessionStatePath(env)
-  await mkdir(dirname(file), { recursive: true })
-  const temp = `${file}.${process.pid}.${Date.now()}.tmp`
-  await writeFile(temp, JSON.stringify({ version: STATE_VERSION, sessions: state.sessions }, null, 2) + '\n', 'utf8')
-  await rename(temp, file)
+  await writeTextAtomic(file, JSON.stringify({ version: STATE_VERSION, sessions: state.sessions }, null, 2) + '\n', options)
 }
 
-function mutateNewSessionState(env, mutate) {
+function mutateNewSessionState(env, mutate, options) {
   const operation = writeChain.then(async () => {
     const state = await readNewSessionState(env)
     await mutate(state.sessions)
-    await writeState(state, env)
+    await writeState(state, env, options)
     return state
   })
   writeChain = operation.catch(() => {})
@@ -237,8 +239,8 @@ export async function isClaimedNewSession(env, openCodeSessionId, client = null)
   }
 }
 
-async function clearNewSessionEntry(env, dshSessionId) {
-  await mutateNewSessionState(env, (sessions) => { delete sessions[dshSessionId] })
+async function clearNewSessionEntry(env, dshSessionId, options) {
+  await mutateNewSessionState(env, (sessions) => { delete sessions[dshSessionId] }, options)
 }
 
 async function findClaimedOpenCodeSession(client, dshSessionId, creationId) {
@@ -330,10 +332,16 @@ async function bindOnce({ ctx, agent, sessionId, cwd, snapshotKey, readSessionRe
     updatedAt: now,
     status: 'active',
   })
-  map = await loadSessionMap(undefined, env)
-  map.set(openCodeSessionId, mapping)
-  if (legacyId && legacyId !== openCodeSessionId) map.delete(legacyId)
-  await saveSessionMap(map, undefined, env)
+  // The claim above is durable, so a failed map commit is recoverable without
+  // creating or materializing another OpenCode session. Only take the map lock
+  // for the fresh read/merge/save; never wait on the new-session write chain
+  // while holding it. Derived bookkeeping happens strictly after the commit.
+  await withSessionMapLock(async () => {
+    const fresh = await loadSessionMap(undefined, env)
+    fresh.set(openCodeSessionId, mapping)
+    if (legacyId && legacyId !== openCodeSessionId) fresh.delete(legacyId)
+    await saveSessionMap(fresh, undefined, env)
+  })
   if (typeof rememberSession === 'function') {
     const record = acpRecordFor(mapping, { snapshotKey })
     if (record) await Promise.resolve(rememberSession(sessionId, record))

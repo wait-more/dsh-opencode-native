@@ -10,7 +10,11 @@ export function dueImportRetries(map, now = Date.now()) {
   for (const [ocId, mapping] of map) {
     if (!mapping || mapping.kind === 'subagent' || mapping.mirrorHidden) continue
     if (mapping.status !== 'error' && mapping.status !== 'pending' && mapping.status !== 'hydrating') continue
-    const retryAt = Number(mapping.nextImportAt)
+    // Missing nextImportAt means "no retry deadline has been set yet". Those
+    // rows may have been dropped from the initial queue (for example after a
+    // transient journal deferral), so they must still become due instead of
+    // being excluded forever by Number(undefined) => NaN.
+    const retryAt = mapping.nextImportAt === undefined || mapping.nextImportAt === null || mapping.nextImportAt === '' ? 0 : Number(mapping.nextImportAt)
     if (!Number.isFinite(retryAt) || retryAt > now) continue
     ids.push(ocId)
   }

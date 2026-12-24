@@ -220,6 +220,7 @@ test('mirror worker materializes child sessions through a bounded concurrent poo
     const started = []
     const worker = createMirrorWorker({
       ctx: { logger: { info() {}, warn() {} } }, env, logger: { info() {}, warn() {} },
+      journal: false,
       childImportConcurrency: 3,
       client: {
         async listSessions() { return [{ id: parentOc }, ...children] },

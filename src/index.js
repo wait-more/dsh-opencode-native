@@ -280,28 +280,57 @@ export function apply(ctx) {
     const rootConcurrency = resolveImportConcurrency(process.env, { role: 'root' });
     const subagentConcurrency = resolveImportConcurrency(process.env, { role: 'subagent' });
     (ctx.logger ?? console).info?.(`[opencode-native] import concurrency root=${rootConcurrency} subagents=${subagentConcurrency}`);
+    mirrorWorker = createMirrorWorker({
+      ctx,
+      client,
+      intervalMs: 1500,
+      childImportConcurrency: subagentConcurrency,
+    });
     importQueue = createImportQueue({
       initial: [...discovered.restore, ...discovered.pending],
       logger: ctx.logger ?? console,
       isActive: async (id) => (await loadSessionMap(undefined, process.env)).get(id)?.status === 'active',
       concurrency: rootConcurrency,
       importOne: async (id, { signal }) => {
+        if (mirrorWorker.journalStatus().blocked) {
+          // The entry was already removed from the import queue. Schedule a
+          // later retry so a real unresolved intent does not silently strand
+          // it in hydrating forever.
+          try {
+            const map = await loadSessionMap(undefined, process.env)
+            const mapping = map.get(id)
+            if (mapping && mapping.status !== 'active') {
+              mapping.nextImportAt = Date.now() + 15000
+              await saveSessionMap(map, undefined, process.env)
+            }
+          } catch { /* recovery timer retries */ }
+          return
+        }
         let error = null
         try {
-          await bootstrapOpenCodeNative(ctx, {
-            client,
-            agent: discovered.agent,
-            env: process.env,
-            logger: ctx.logger ?? console,
-            only: [id],
-            limit: 1,
-            signal,
-            isCancelled: () => unloading,
+          await mirrorWorker.runRootImport(id, async () => {
+            const outcome = await bootstrapOpenCodeNative(ctx, {
+              client,
+              agent: discovered.agent,
+              env: process.env,
+              logger: ctx.logger ?? console,
+              only: [id],
+              limit: 1,
+              signal,
+              isCancelled: () => unloading,
+            })
+            if (unloading || signal?.aborted) {
+              const cancelled = new Error('root import was cancelled after native work may have started')
+              cancelled.code = 'ERR_OPENCODE_NATIVE_IMPORT_CANCELLED'
+              throw cancelled
+            }
+            return outcome
           })
         } catch (failure) {
           error = failure
         }
         if (unloading || signal?.aborted) return
+        if (error && (error.journalFatal || mirrorWorker.journalStatus().blocked)) throw error
         try {
           const map = await loadSessionMap(undefined, process.env)
           const mapping = map.get(id)
@@ -323,12 +352,6 @@ export function apply(ctx) {
       },
     });
     importQueue.start();
-    mirrorWorker = createMirrorWorker({
-      ctx,
-      client,
-      intervalMs: 1500,
-      childImportConcurrency: subagentConcurrency,
-    });
     mirrorWorker.start();
     formService = createFormService({ client, env: process.env, logger: ctx.logger ?? console, nativeBridge: nativeQuestionBridge });
     formService.start();
@@ -909,7 +932,11 @@ export function apply(ctx) {
         const kind = await classifyBundleUnload(pluginManager, packageName);
         traceImport(env, 'plugin.unload.kind', { kind });
         if (kind === 'uninstall') {
-          await withSessionMapLock(() => cleanupAllNativeMirrors({ ctx: cleanupCtx, env, logger }));
+          await withSessionMapLock(async () => {
+            const cleanup = () => cleanupAllNativeMirrors({ ctx: cleanupCtx, env, logger });
+            if (mirrorWorker?.runCleanupEffect) await mirrorWorker.runCleanupEffect(cleanup);
+            else await cleanup();
+          });
         } else if (kind === 'temporary-disable' || kind === 'maybe-uninstall') {
           // Temporary disable: archive/hide mirrors without deleting native
           // logs, mappings, ACP records or OpenCode source sessions.
@@ -919,7 +946,11 @@ export function apply(ctx) {
             // Confirm the package really disappears before clearing hidden data.
             void (async () => {
               if (await waitForBundleRemoval(pluginManager, packageName)) {
-                await withSessionMapLock(() => cleanupAllNativeMirrors({ ctx: cleanupCtx, env, logger }));
+                await withSessionMapLock(async () => {
+                  const cleanup = () => cleanupAllNativeMirrors({ ctx: cleanupCtx, env, logger });
+                  if (mirrorWorker?.runCleanupEffect) await mirrorWorker.runCleanupEffect(cleanup);
+                  else await cleanup();
+                });
               }
             })().catch((error) => {
               logger.warn?.(`[opencode-native] deferred uninstall cleanup failed: ${error instanceof Error ? error.message : String(error)}`);

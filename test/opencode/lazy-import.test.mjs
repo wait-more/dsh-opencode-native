@@ -125,7 +125,7 @@ test('retry enqueue does not abort the active import and starts an idle queue', 
   } finally { queue.stop() }
 })
 
-test('import retry selection only returns failed entries whose backoff deadline is due', () => {
+test('import retry selection returns due failures and rows that never got a retry deadline', () => {
   const now = 1_000
   const map = new Map([
     ['fresh', { status: 'hydrating', nextImportAt: undefined }],
@@ -137,7 +137,7 @@ test('import retry selection only returns failed entries whose backoff deadline 
     ['subagent', { status: 'hydrating', kind: 'subagent', nextImportAt: 1 }],
     ['hidden', { status: 'hydrating', mirrorHidden: true, nextImportAt: 1 }],
   ])
-  assert.deepEqual(dueImportRetries(map, now), ['due', 'errorDue'])
+  assert.deepEqual(dueImportRetries(map, now), ['fresh', 'due', 'errorDue', 'pendingNoRetry'])
 })
 
 test('bounded concurrent hydration runs multiple roots without exceeding the configured limit', async () => {

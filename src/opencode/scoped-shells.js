@@ -11,6 +11,14 @@ export function createScopedShellObserver({ ctx, client, env = process.env, logg
   let ticking = false
   let disposed = false
   const shells = new Map()
+  const tasks = new Set()
+  function report(operation) {
+    const task = Promise.resolve().then(operation)
+    tasks.add(task)
+    task.finally(() => tasks.delete(task)).catch((error) => {
+      if (!disposed) try { logger.warn?.(`[opencode-native] scoped shell observer failed: ${error instanceof Error ? error.message : String(error)}`) } catch { /* diagnostics cannot reject */ }
+    })
+  }
 
   const loadMap = async () => {
     const { loadSessionMap } = await import('./session-map.js')
@@ -34,14 +42,14 @@ export function createScopedShellObserver({ ctx, client, env = process.env, logg
             if (shell && shell.metadata && shell.metadata.sessionID) found.push({ shell, directory })
           }
         } catch (error) {
-          logger.warn?.(`[opencode-native] scoped shell list ${directory}: ${error instanceof Error ? error.message : String(error)}`)
+          if (!disposed) report(() => logger.warn?.(`[opencode-native] scoped shell list ${directory}: ${error instanceof Error ? error.message : String(error)}`))
         }
       }
       if (found.length === 0 && typeof client.listShellJobs === 'function') {
         try {
           for (const shell of await client.listShellJobs() || []) if (shell && shell.sessionID) found.push({ shell, directory: '' })
         } catch (error) {
-          logger.warn?.(`[opencode-native] scoped shell list: ${error instanceof Error ? error.message : String(error)}`)
+          if (!disposed) report(() => logger.warn?.(`[opencode-native] scoped shell list: ${error instanceof Error ? error.message : String(error)}`))
         }
       }
       const seen = new Set()
@@ -84,19 +92,24 @@ export function createScopedShellObserver({ ctx, client, env = process.env, logg
     return true
   }
 
-  function start() {
-    if (disposed || timer !== null) return
-    timer = setInterval(() => { void tick() }, pollIntervalMs)
-    timer.unref?.()
-    void tick()
+  async function drain() {
+    while (tasks.size > 0) await Promise.allSettled([...tasks])
   }
 
-  function stop() {
+  function start() {
+    if (disposed || timer !== null) return
+    timer = setInterval(() => { report(tick) }, pollIntervalMs)
+    timer.unref?.()
+    report(tick)
+  }
+
+  async function stop() {
     disposed = true
     if (timer !== null) clearInterval(timer)
     timer = null
     shells.clear()
+    await drain()
   }
 
-  return { start, stop, tick, list, cancel, get count() { return shells.size } }
+  return { start, stop, drain, tick, list, cancel, get count() { return shells.size } }
 }

@@ -3,7 +3,7 @@
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { dataDir, loadSessionMap, saveSessionMap } from './session-map.js'
+import { dataDir, dshSessionIdFor, loadSessionMap, saveSessionMap } from './session-map.js'
 import { advanceCursor, canMirrorExternally, newMessagesAfterCursor } from './mirror.js'
 import { appendNativeEventAt, translateOpenCodeMessages } from './native-materialize.js'
 import { subscribeAcpTurns } from '../mirror-events.js'
@@ -15,13 +15,15 @@ import { isClaimedNewSession } from './new-session.js'
 import { appendSubagentCatalogEntries, importOpenCodeSubagent } from './subagents.js'
 import { withSessionMapLock } from './map-lock.js'
 import { traceImport } from './trace.js'
+import { openMirrorJournal, MirrorJournalBusyError, MirrorJournalReadError, MirrorJournalUnresolvedError } from './mirror-journal.js'
+import { isAtomicWriteError } from '../util/atomic-json.js'
 
 const TURN_TYPES = new Set(['turn/start', 'turn/end', 'step/start', 'step/end', 'system/message', 'assistant/message', 'tool/call', 'tool/result'])
 
 function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)) }
 
 /** Append completed external OpenCode messages as one or more native DSH turns. */
-export async function appendExternalMessages(ctx, dshSessionId, messages, { provider = 'acp-opencode' } = {}) {
+export async function appendExternalMessages(ctx, dshSessionId, messages, { provider = 'acp-opencode', report = false } = {}) {
   if (!ctx || !dshSessionId || !Array.isArray(messages) || messages.length === 0) return 0
   return withWritableNativeSession(ctx, dshSessionId, async (session) => {
     const maxTurn = maxTurnOf(session)
@@ -36,7 +38,7 @@ export async function appendExternalMessages(ctx, dshSessionId, messages, { prov
       appended += 1
     }
     await flushNativeWrite(ctx, session)
-    return appended
+    return report ? { value: appended, wrote: appended > 0 } : appended
   })
 }
 
@@ -112,7 +114,7 @@ async function republishNativeRow(ctx, dshSessionId, logger) {
  * an OPEN native turn (no step/turn end yet). This keeps DSH live without
  * emitting one "completed" row per internal OpenCode tool step.
  */
-export async function appendExternalTurnStart(ctx, dshSessionId, userMessage, { provider = 'acp-opencode', liveSessions = null } = {}) {
+export async function appendExternalTurnStart(ctx, dshSessionId, userMessage, { provider = 'acp-opencode', liveSessions = null, report = false } = {}) {
   if (!ctx || !dshSessionId || !userMessage || (userMessage.type !== 'user' && userMessage.type !== 'synthetic')) return null
   return withWritableNativeSession(ctx, dshSessionId, async (session) => {
     const turn = maxTurnOf(session) + 1
@@ -122,10 +124,10 @@ export async function appendExternalTurnStart(ctx, dshSessionId, userMessage, { 
       // assistant/tool steps arrive as ordinary mirrored steps. Background
       // tasks are represented by the native jobs panel, not text hints.
       const hint = backgroundCompletionHint(userMessage)
-      if (!hint) return null
+      if (!hint) return report ? { value: null, wrote: false } : null
       appendNativeEventAt(session, 'turn/start', { turn }, undefined, userMessage.time?.created)
       await flushNativeWrite(ctx, session)
-      return turn
+      return report ? { value: turn, wrote: true } : turn
     }
     const translated = translateOpenCodeMessages([userMessage, { type: 'idle', time: { created: Date.now() } }], { provider })
     const allowed = new Set(['turn/start', 'step/start', 'user/message'])
@@ -137,14 +139,14 @@ export async function appendExternalTurnStart(ctx, dshSessionId, userMessage, { 
       appendNativeEventAt(session, type, data, opts, time)
       if (type === 'user/message') wroteUser = true
     }
-    if (!wroteUser) return null
+    if (!wroteUser) return report ? { value: null, wrote: false } : null
     await flushNativeWrite(ctx, session)
-    return turn
+    return report ? { value: turn, wrote: true } : turn
   }, liveSessions)
 }
 
 /** Complete the already-open native turn with one aggregated assistant message + tools. */
-export async function appendExternalTurnFinish(ctx, dshSessionId, turnMessages, { turn, provider = 'acp-opencode' } = {}) {
+export async function appendExternalTurnFinish(ctx, dshSessionId, turnMessages, { turn, provider = 'acp-opencode', report = false } = {}) {
   if (!ctx || !dshSessionId || !Number.isInteger(turn) || !Array.isArray(turnMessages) || turnMessages.length === 0) return 0
   return withWritableNativeSession(ctx, dshSessionId, async (session) => {
     const translated = translateOpenCodeMessages(turnMessages, { provider })
@@ -158,18 +160,22 @@ export async function appendExternalTurnFinish(ctx, dshSessionId, turnMessages, 
       appended += 1
     }
     await flushNativeWrite(ctx, session)
-    return appended
+    return report ? { value: appended, wrote: appended > 0 } : appended
   })
 }
 
 /** Append ONE completed OpenCode assistant/tool step to the already-open native turn. */
-export async function appendExternalStep(ctx, dshSessionId, assistantMessage, { turn, step, stepOpen = true, provider = 'acp-opencode', liveSessions = null, pendingBackgroundIds = [] } = {}) {
+export async function appendExternalStep(ctx, dshSessionId, assistantMessage, { turn, step, stepOpen = true, provider = 'acp-opencode', liveSessions = null, pendingBackgroundIds = [], report = false } = {}) {
   if (!ctx || !dshSessionId || !assistantMessage || assistantMessage.type !== 'assistant' || !Number.isInteger(turn) || !Number.isInteger(step)) return false
   const finish = typeof assistantMessage.finish === 'string' ? assistantMessage.finish : ''
   const isFinal = finish.length > 0 && finish !== 'tool-calls'
   return withWritableNativeSession(ctx, dshSessionId, async (session) => {
     const stepStartedAt = assistantMessage.time?.created
-    if (!stepOpen) appendNativeEventAt(session, 'step/start', { turn, step }, undefined, stepStartedAt)
+    let wroteAny = false
+    if (!stepOpen) {
+      appendNativeEventAt(session, 'step/start', { turn, step }, undefined, stepStartedAt)
+      wroteAny = true
+    }
     const translated = translateOpenCodeMessages([assistantMessage], { provider })
     const keep = new Set(['assistant/message', 'tool/call', 'tool/result'])
     let wrote = false
@@ -180,31 +186,32 @@ export async function appendExternalStep(ctx, dshSessionId, assistantMessage, { 
       else if (data && typeof data === 'object' && type === 'assistant/message') data = { ...data, turn, step }
       appendNativeEventAt(session, type, data, opts, time)
       wrote = true
+      wroteAny = true
     }
-    if (!wrote) return false
+    if (!wrote && !wroteAny) return report ? { value: false, wrote: false } : false
     const finishedAt = assistantMessage.time?.completed || assistantMessage.time?.created
     appendNativeEventAt(session, 'step/end', { turn, step }, undefined, finishedAt)
     if (isFinal) appendNativeEventAt(session, 'turn/end', { turn, reason: 'completed' }, undefined, finishedAt)
     await flushNativeWrite(ctx, session)
-    return isFinal
+    return report ? { value: isFinal, wrote: true } : isFinal
   }, liveSessions)
 }
 
 /** Close an external turn on OpenCode idle when no final assistant message followed. */
-export async function closeExternalOpenTurn(ctx, dshSessionId, { turn, step, stepOpen = false, liveSessions = null, pendingBackgroundIds = [] } = {}) {
-  if (!ctx || !dshSessionId || !Number.isInteger(turn)) return 0
+export async function closeExternalOpenTurn(ctx, dshSessionId, { turn, step, stepOpen = false, liveSessions = null, pendingBackgroundIds = [], report = false } = {}) {
+  if (!ctx || !dshSessionId || !Number.isInteger(turn)) return report ? { value: 0, wrote: false } : 0
   return withWritableNativeSession(ctx, dshSessionId, async (session) => {
     if (stepOpen && Number.isInteger(step)) {
       session.append('step/end', { turn, step })
     }
     session.append('turn/end', { turn, reason: 'completed' })
     await flushNativeWrite(ctx, session)
-    return 1
+    return report ? { value: 1, wrote: true } : 1
   }, liveSessions)
 }
 
 export function createMirrorWorker({
-  ctx, client, env = process.env, logger = ctx?.logger ?? console, intervalMs = 1500, mapFile,
+  ctx, client, env = process.env, logger = ctx?.logger ?? console, intervalMs = 1500, mapFile, mapOptions = {}, journalOptions = {}, journal = true,
   append = appendExternalMessages,
   openTurn = appendExternalTurnStart,
   finishTurn = appendExternalTurnFinish,
@@ -224,6 +231,9 @@ export function createMirrorWorker({
 }) {
   let timer = null
   let running = false
+  let tickPromise = null
+  let eventLoopPromise = null
+  let eventWake = null
   const idleWaiters = []
   let disposed = false
   let eventAbort = null
@@ -249,6 +259,112 @@ export function createMirrorWorker({
     }
   })
 
+  const journalEnabled = journal !== false
+  let journalObject = journal && typeof journal === 'object' ? journal : null
+  let journalPromise = null
+  let lastPersistenceError = null
+  let journalBlocked = false
+  let journalBlockedReason = null
+
+  function markJournalFatal(error) {
+    if (error && typeof error === 'object') {
+      try { error.journalFatal = true } catch { /* frozen errors still abort this tick */ }
+    }
+    return error
+  }
+
+  function isJournalBlocking(error) {
+    return Boolean(error && (error.journalFatal || error instanceof MirrorJournalReadError || error instanceof MirrorJournalUnresolvedError))
+  }
+
+  async function loadJournal() {
+    if (!journalEnabled) return null
+    if (journalObject) return journalObject
+    if (!journalPromise) {
+      journalPromise = openMirrorJournal({ env, ...mapOptions, ...journalOptions }).catch((error) => {
+        journalPromise = null
+        throw error
+      })
+    }
+    return journalPromise
+  }
+
+  async function recoverJournal(map) {
+    const journal = await loadJournal()
+    if (!journal) return
+    await journal.load()
+    const recovered = journal.recover(map)
+    if (recovered.changed) await saveSessionMap(map, mapFile, env, mapOptions)
+    const fresh = await loadSessionMap(mapFile, env)
+    await journal.ack(journal.pendingReceiptIds(), fresh)
+  }
+
+  function applyReceiptToMap(receipt, map) {
+    for (const snapshot of receipt.snapshots) {
+      if (snapshot.draft === null) { map.delete(snapshot.ocId); continue }
+      const existing = map.get(snapshot.ocId)
+      if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
+        for (const key of Object.keys(existing)) if (!Object.hasOwn(snapshot.draft, key)) delete existing[key]
+        Object.assign(existing, structuredClone(snapshot.draft))
+      } else {
+        map.set(snapshot.ocId, structuredClone(snapshot.draft))
+      }
+    }
+  }
+
+  /**
+   * Put one native effect behind the durable protocol. The effect must only
+   * report wrote:true after the corresponding native flush has succeeded.
+   * Unknown failures deliberately leave the intent in place: recovery fences
+   * all later effects instead of guessing whether a replay is safe.
+   */
+  async function journaledEffect({ type, ocId, dshId, detail = null, effect, noEffectError, wrote, unknown, snapshots, map }) {
+    if (!journalEnabled) return effect()
+    const journal = await loadJournal()
+    let tx
+    try {
+      tx = await journal.begin({ type, ocId, dshId, detail })
+    } catch (error) {
+      // Another in-process effect holds the single-writer transaction. This is
+      // contention, not an unknown native outcome: defer instead of fencing.
+      if (error instanceof MirrorJournalBusyError) throw error
+      throw markJournalFatal(error)
+    }
+    let outcome
+    try {
+      outcome = await effect()
+    } catch (error) {
+      if (noEffectError && noEffectError(error)) {
+        try { await journal.noop(tx) } catch (journalError) { throw markJournalFatal(journalError) }
+        throw error
+      }
+      throw markJournalFatal(error)
+    }
+    if (unknown && unknown(outcome)) {
+      throw markJournalFatal(new MirrorJournalUnresolvedError(`${type} for ${ocId} returned a partial/unknown native outcome; automatic writes are fenced`, { ocId, dshId }))
+    }
+    if (!wrote(outcome)) {
+      try { await journal.noop(tx) } catch (error) { throw markJournalFatal(error) }
+      return outcome
+    }
+    let receipt
+    try {
+      receipt = await journal.applied(tx, snapshots(outcome))
+      applyReceiptToMap(receipt, map)
+      await saveSessionMap(map, mapFile, env, mapOptions)
+      const fresh = await loadSessionMap(mapFile, env)
+      await journal.ack([receipt.id], fresh)
+    } catch (error) {
+      throw markJournalFatal(error)
+    }
+    traceImport(env, 'mirror.journal.applied', { id: tx.id, type, ocId, dshId })
+    return outcome
+  }
+
+  function reportedWrote(result) {
+    return Boolean(result && typeof result === 'object' && typeof result.wrote === 'boolean') ? result.wrote : undefined
+  }
+
   async function removeMirroredSession(map, ocId, mapping) {
     const dshId = mapping.dshSessionId
     // A removed OpenCode root owns its subagent children in DSH as well.
@@ -261,15 +377,43 @@ export function createMirrorWorker({
     }
     // Drop our own live mirror handle first; deleteNativeSession then safely
     // cancels/evicts an idle or running DSH Agent and detaches the Session.
-    releaseLiveSession(dshId, liveSessions)
-    acpActive.delete(dshId)
-    skipDshTurn.delete(dshId)
-    pendingDeletions.delete(ocId)
-    pendingImports.delete(ocId)
-    pendingChildImports.delete(ocId)
-    await deleteNative(ctx, mapping, { env, logger })
-    map.delete(ocId)
+    await journaledEffect({
+      type: 'delete',
+      ocId,
+      dshId,
+      effect: async () => {
+        // Drop our own live mirror handle first; deleteNativeSession then safely
+        // cancels/evicts an idle or running DSH Agent and detaches the Session.
+        releaseLiveSession(dshId, liveSessions)
+        acpActive.delete(dshId)
+        skipDshTurn.delete(dshId)
+        pendingDeletions.delete(ocId)
+        pendingImports.delete(ocId)
+        pendingChildImports.delete(ocId)
+        return deleteNative(ctx, mapping, { env, logger })
+      },
+      unknown: (outcome) => Boolean(outcome && typeof outcome === 'object' && Array.isArray(outcome.warnings) && outcome.warnings.length > 0),
+      wrote: (outcome) => outcome === undefined || (outcome && typeof outcome === 'object' ? outcome.deleted !== false : Boolean(outcome)),
+      snapshots: () => [{ ocId, draft: null }],
+      map,
+    })
     logger.info?.(`[opencode-native] OpenCode session deleted; removed DSH mirror ${ocId} -> ${dshId}`)
+  }
+
+  function waitForEventRetry(ms) {
+    return new Promise((resolve) => {
+      let settled = false
+      const done = () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        if (eventWake === done) eventWake = null
+        resolve()
+      }
+      const timer = setTimeout(done, ms)
+      timer.unref?.()
+      eventWake = done
+    })
   }
 
   async function runEventLoop() {
@@ -291,7 +435,7 @@ export function createMirrorWorker({
       }
       if (disposed) break
       reconcileRequested = true
-      await sleep(eventRetryMs)
+      await waitForEventRetry(eventRetryMs)
     }
   }
 
@@ -505,15 +649,31 @@ export function createMirrorWorker({
     }
     let changed = 0
     for (const [parentDshSessionId, group] of groups) {
+      const primary = group[0].mapping
       try {
-        const result = await appendSubagentCatalogs(ctx, parentDshSessionId, group.map((item) => item.entry), { logger })
-        if (result === 'deferred') continue
-        for (const item of group) {
-          if (!item.mapping.catalogPending) continue
-          delete item.mapping.catalogPending
-          changed += 1
-        }
+        await journaledEffect({
+          type: 'subagent-catalog',
+          ocId: primary.openCodeSessionId,
+          dshId: primary.dshSessionId,
+          detail: { parentDshSessionId, count: group.length },
+          effect: async () => {
+            const outcome = await appendSubagentCatalogs(ctx, parentDshSessionId, group.map((item) => item.entry), { logger })
+            if (outcome !== 'deferred') {
+              for (const item of group) {
+                if (!item.mapping.catalogPending) continue
+                delete item.mapping.catalogPending
+                changed += 1
+              }
+            }
+            return outcome
+          },
+          unknown: (outcome) => outcome === 'deferred',
+          wrote: (outcome) => outcome === undefined || outcome === 'added' || outcome === 'present',
+          snapshots: () => group.map((item) => ({ ocId: item.mapping.openCodeSessionId, draft: item.mapping })),
+          map,
+        })
       } catch (error) {
+        if (isJournalBlocking(error) || isAtomicWriteError(error)) throw error
         logger.warn?.(`[opencode-native] pending subagent catalog ${parentDshSessionId}: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
@@ -550,32 +710,71 @@ export function createMirrorWorker({
           if (!childSession && typeof client.getSession === 'function') childSession = await client.getSession(childId, controller.signal)
           if (!childSession) return
           if (disposed || controller.signal.aborted) return
-          childMapping = await importSubagent({
-            childSession,
-            parentMapping: parent,
-            hint: item.hint || null,
-            env,
-            logger,
-            signal: controller.signal,
-          })
-          if (disposed || controller.signal.aborted) {
-            cleanup = true
+          if (!journalEnabled) {
+            childMapping = await importSubagent({
+              childSession,
+              parentMapping: parent,
+              hint: item.hint || null,
+              env,
+              logger,
+              signal: controller.signal,
+            })
+            if (disposed || controller.signal.aborted) { cleanup = true; return }
+            await withSessionMapLock(async () => {
+              if (disposed) { cleanup = true; return }
+              const fresh = await loadSessionMap(mapFile, env)
+              const freshParent = fresh.get(parentId)
+              if (!freshParent || freshParent.status !== 'active' || freshParent.mirrorHidden) { cleanup = true; return }
+              fresh.set(childId, childMapping)
+              await saveSessionMap(fresh, mapFile, env, mapOptions)
+            })
+            if (cleanup) return
+            logger.info?.(`[opencode-native] imported OpenCode subagent ${childId} -> ${childMapping.dshSessionId} (parent ${parent.openCodeSessionId})`)
             return
           }
           await withSessionMapLock(async () => {
-            if (disposed) { cleanup = true; return }
+            if (disposed || controller.signal.aborted) return
             const fresh = await loadSessionMap(mapFile, env)
             const freshParent = fresh.get(parentId)
-            if (!freshParent || freshParent.status !== 'active' || freshParent.mirrorHidden) {
-              cleanup = true
-              return
-            }
-            fresh.set(childId, childMapping)
-            await saveSessionMap(fresh, mapFile, env)
+            if (!freshParent || freshParent.status !== 'active' || freshParent.mirrorHidden) return
+            await journaledEffect({
+              type: 'import-subagent',
+              ocId: childId,
+              dshId: dshSessionIdFor(childId),
+              effect: async () => {
+                const outcome = await importSubagent({
+                  childSession,
+                  parentMapping: freshParent,
+                  hint: item.hint || null,
+                  env,
+                  logger,
+                  signal: controller.signal,
+                })
+                if (!outcome || typeof outcome !== 'object' || typeof outcome.dshSessionId !== 'string') {
+                  throw new Error('OpenCode subagent import returned no durable mapping')
+                }
+                childMapping = outcome
+                return outcome
+              },
+              wrote: () => true,
+              noEffectError: (error) => error?.code === 'opencode-native/subagent-empty' || error?.status === 404,
+              snapshots: () => [{ ocId: childId, draft: childMapping }],
+              map: fresh,
+            })
+            if (disposed || controller.signal.aborted) cleanup = true
           })
           if (cleanup) return
           logger.info?.(`[opencode-native] imported OpenCode subagent ${childId} -> ${childMapping.dshSessionId} (parent ${parent.openCodeSessionId})`)
         } catch (error) {
+          if (isJournalBlocking(error) || isAtomicWriteError(error)) {
+            lastPersistenceError = error
+            if (error instanceof MirrorJournalUnresolvedError || error instanceof MirrorJournalReadError) {
+              journalBlocked = true
+              journalBlockedReason = error instanceof Error ? error.message : String(error)
+            }
+            logger.error?.(`[opencode-native] subagent import ${childId} persistence suspended: ${error instanceof Error ? error.message : String(error)}`)
+            return
+          }
           if (disposed || controller.signal.aborted || error?.name === 'AbortError') return
           if (error && error.status === 404) return
           const previous = pendingChildImports.get(childId) || item
@@ -586,7 +785,21 @@ export function createMirrorWorker({
           logger.warn?.(`[opencode-native] subagent import ${childId} deferred: ${error instanceof Error ? error.message : String(error)}`)
         } finally {
           if (cleanup && childMapping) {
-            try { await deleteNative(ctx, childMapping, { env, logger }) } catch { /* best effort for cancelled import */ }
+            try {
+              await withSessionMapLock(async () => {
+                const fresh = await loadSessionMap(mapFile, env)
+                await journaledEffect({
+                  type: 'delete',
+                  ocId: childId,
+                  dshId: childMapping.dshSessionId,
+                  effect: () => deleteNative(ctx, childMapping, { env, logger }),
+                  unknown: (outcome) => Boolean(outcome && typeof outcome === 'object' && Array.isArray(outcome.warnings) && outcome.warnings.length > 0),
+                  wrote: (outcome) => outcome === undefined || (outcome && typeof outcome === 'object' ? outcome.deleted !== false : Boolean(outcome)),
+                  snapshots: () => [{ ocId: childId, draft: null }],
+                  map: fresh,
+                })
+              })
+            } catch (error) { lastPersistenceError = error }
           }
           activeChildImports.delete(childId)
         }
@@ -595,7 +808,7 @@ export function createMirrorWorker({
     }
   }
 
-  async function mirrorFullRange(mapping, dshId, ocId, liveSessions) {
+  async function mirrorFullRange(mapping, dshId, ocId, liveSessions, map) {
     if (typeof client.fetchAllMessages !== 'function') return false
     let all
     try { all = await client.fetchAllMessages(ocId) } catch (error) {
@@ -627,21 +840,59 @@ export function createMirrorWorker({
     if (fresh.length > 0) {
       const result = advanceCursor(all, mapping.lastMirroredMessageId)
       if (result.messages && result.messages.length > 0) {
-        await append(ctx, dshId, result.messages, { provider: 'acp-opencode' })
-        mapping.lastMirroredMessageId = result.cursor
-        if (result.lastMirroredAt) mapping.lastMirroredAt = result.lastMirroredAt
+        await journaledEffect({
+          type: 'append',
+          ocId,
+          dshId,
+          effect: async () => {
+            const outcome = await append(ctx, dshId, result.messages, { provider: 'acp-opencode', report: true })
+            if (reportedWrote(outcome) !== false) {
+              mapping.lastMirroredMessageId = result.cursor
+              if (result.lastMirroredAt) mapping.lastMirroredAt = result.lastMirroredAt
+            }
+            return outcome
+          },
+          wrote: (outcome) => {
+            const explicit = reportedWrote(outcome)
+            if (explicit !== undefined) return explicit
+            return !(outcome === 0 || outcome === false || outcome === null)
+          },
+          snapshots: () => [{ ocId, draft: mapping }],
+          map,
+        })
         return true
       }
     }
     const starter = Array.isArray(fresh) ? fresh.find((message) => message && (message.type === 'user' || (message.type === 'synthetic' && backgroundCompletionHint(message)))) : null
     if (starter) {
       const syntheticWake = starter.type === 'synthetic'
-      const turn = await openTurn(ctx, dshId, starter, { provider: 'acp-opencode', liveSessions })
+      let turn = null
+      await journaledEffect({
+        type: 'open-turn',
+        ocId,
+        dshId,
+        effect: async () => {
+          const outcome = await openTurn(ctx, dshId, starter, { provider: 'acp-opencode', liveSessions, report: true })
+          const value = outcome && typeof outcome === 'object' && 'value' in outcome ? outcome.value : outcome
+          if (Number.isInteger(value)) {
+            turn = value
+            mapping.mirrorOpenTurn = value
+            mapping.mirrorOpenStep = 1
+            mapping.mirrorStepOpen = !syntheticWake
+            mapping.mirrorOpenSeen = []
+          }
+          return outcome
+        },
+        wrote: (outcome) => {
+          const explicit = reportedWrote(outcome)
+          if (explicit !== undefined) return explicit
+          const value = outcome && typeof outcome === 'object' && 'value' in outcome ? outcome.value : outcome
+          return Number.isInteger(value)
+        },
+        snapshots: () => [{ ocId, draft: mapping }],
+        map,
+      })
       if (Number.isInteger(turn)) {
-        mapping.mirrorOpenTurn = turn
-        mapping.mirrorOpenStep = 1
-        mapping.mirrorStepOpen = !syntheticWake
-        mapping.mirrorOpenSeen = []
         traceImport(env, 'mirror.full-resync.open', { ocId, dshId, turn, starter: starter.id })
         return true
       }
@@ -673,6 +924,18 @@ export function createMirrorWorker({
     try {
       await withSessionMapLock(async () => {
       let map = await loadSessionMap(mapFile, env)
+      const journalState = await loadJournal()
+      // A direct root import is currently executing under this same shared
+      // journal. Its intent is in flight, not unresolved; skip this tick and
+      // let the importer finish before attempting recovery again.
+      if (journalState?.busy()) {
+        traceImport(env, 'mirror.tick.defer-busy-journal', {})
+        return
+      }
+      await recoverJournal(map)
+      journalBlocked = false
+      journalBlockedReason = null
+      lastPersistenceError = null
       traceImport(env, 'mirror.lock.acquired', { size: map.size })
       let dirty = false
       pollRound += 1
@@ -701,7 +964,10 @@ export function createMirrorWorker({
             const check = await confirmOpenCodeDeleted(client, ocId)
             if (check.confirmed) { await removeMirroredSession(map, ocId, mapping); dirty = true }
             else if (check.error) logger.warn?.(`[opencode-native] deletion reconciliation deferred for ${ocId}: ${check.error instanceof Error ? check.error.message : String(check.error)}`)
-          } catch (error) { logger.warn?.(`[opencode-native] deletion cleanup ${ocId} failed: ${error instanceof Error ? error.message : String(error)}`) }
+          } catch (error) {
+            if (isJournalBlocking(error) || isAtomicWriteError(error)) throw error
+            logger.warn?.(`[opencode-native] deletion cleanup ${ocId} failed: ${error instanceof Error ? error.message : String(error)}`)
+          }
         }
       }
       for (const ocId of [...pendingDeletions]) {
@@ -712,7 +978,10 @@ export function createMirrorWorker({
           const check = await confirmOpenCodeDeleted(client, ocId)
           if (check.confirmed) { await removeMirroredSession(map, ocId, mapping); dirty = true }
           else if (check.error) { reconcileRequested = true; logger.warn?.(`[opencode-native] deletion event for ${ocId} not confirmed yet: ${check.error instanceof Error ? check.error.message : String(check.error)}`) }
-        } catch (error) { logger.warn?.(`[opencode-native] deletion cleanup ${ocId} failed: ${error instanceof Error ? error.message : String(error)}`) }
+        } catch (error) {
+          if (isJournalBlocking(error) || isAtomicWriteError(error)) throw error
+          logger.warn?.(`[opencode-native] deletion cleanup ${ocId} failed: ${error instanceof Error ? error.message : String(error)}`)
+        }
       }
       if (typeof importSession === 'function' && typeof client.getRecentMessages === 'function') {
         for (const [ocId, due] of [...pendingImports]) {
@@ -734,16 +1003,31 @@ export function createMirrorWorker({
             if (disposed) break
             const ready = advanceCursor(recent, null).messages
             if (!Array.isArray(ready) || ready.length === 0) { pendingImports.set(ocId, Date.now() + pendingImportRetryMs); continue }
-            if (dirty) { await saveSessionMap(map, mapFile, env); dirty = false }
-            const result = await importSession(ctx, ocId, { client, env, logger })
+            if (dirty) { await saveSessionMap(map, mapFile, env, mapOptions); dirty = false }
+            await journaledEffect({
+              type: 'import-root',
+              ocId,
+              dshId: map.get(ocId)?.dshSessionId || dshSessionIdFor(ocId),
+              effect: async () => {
+                const outcome = await importSession(ctx, ocId, { client, env, logger })
+                const latest = await loadSessionMap(mapFile, env)
+                map.clear()
+                for (const [id, value] of latest) map.set(id, value)
+                return outcome
+              },
+              unknown: (outcome) => Boolean(outcome && outcome.results && outcome.results.failed > 0),
+              wrote: (outcome) => outcome !== null && outcome !== false,
+              snapshots: () => [{ ocId, draft: map.get(ocId) }],
+              map,
+            })
             if (disposed) break
-            map = await loadSessionMap(mapFile, env)
             const state = map.get(ocId)
             if (state && state.status === 'active') {
               pendingImports.delete(ocId)
               logger.info?.(`[opencode-native] imported new OpenCode session ${ocId} -> ${state.dshSessionId}`)
             } else pendingImports.set(ocId, Date.now() + pendingImportRetryMs)
           } catch (error) {
+            if (isJournalBlocking(error) || isAtomicWriteError(error)) throw error
             if (error && error.status === 404) { pendingImports.delete(ocId); pendingDeletions.add(ocId) }
             else {
               pendingImports.set(ocId, Date.now() + pendingImportRetryMs)
@@ -835,13 +1119,30 @@ export function createMirrorWorker({
             if (fresh === null) {
               traceImport(env, 'mirror.openturn.cursor-null', { ocId, dshId, cursor: mapping.lastMirroredMessageId, mirrorOpenTurn: mapping.mirrorOpenTurn })
                 traceImport(env, 'mirror.cursor-out-of-window', { ocId, dshId, cursor: mapping.lastMirroredMessageId })
-                await closeOpenTurn(ctx, dshId, { turn: mapping.mirrorOpenTurn, step: mapping.mirrorOpenStep, stepOpen: mapping.mirrorStepOpen === true, liveSessions })
+                await journaledEffect({
+                  type: 'close-turn',
+                  ocId,
+                  dshId,
+                  effect: async () => {
+                    const outcome = await closeOpenTurn(ctx, dshId, { turn: mapping.mirrorOpenTurn, step: mapping.mirrorOpenStep, stepOpen: mapping.mirrorStepOpen === true, liveSessions, report: true })
+                    if (reportedWrote(outcome) !== false) {
+                      delete mapping.mirrorOpenTurn
+                      delete mapping.mirrorOpenStep
+                      delete mapping.mirrorStepOpen
+                      delete mapping.mirrorOpenSeen
+                    }
+                    return outcome
+                  },
+                  wrote: (outcome) => {
+                    const explicit = reportedWrote(outcome)
+                    return explicit === undefined ? true : explicit
+                  },
+                  snapshots: () => [{ ocId, draft: mapping }],
+                  map,
+                })
               if (releaseLiveSession(dshId, liveSessions)) await republishNativeRow(ctx, dshId, logger)
-              delete mapping.mirrorOpenTurn
-              delete mapping.mirrorOpenStep
-              delete mapping.mirrorStepOpen
-              delete mapping.mirrorOpenSeen
-              if (await mirrorFullRange(mapping, dshId, ocId, liveSessions)) dirty = true
+              dirty = true
+              if (await mirrorFullRange(mapping, dshId, ocId, liveSessions, map)) dirty = true
               continue
             }
             const seen = new Set(Array.isArray(mapping.mirrorOpenSeen) ? mapping.mirrorOpenSeen : [])
@@ -859,35 +1160,71 @@ export function createMirrorWorker({
                 }
                 mapping.mirrorBackgroundJobs = [...backgroundJobs]
                 dirty = true
-            const isFinal = await appendStep(ctx, dshId, message, { turn: mapping.mirrorOpenTurn, step: openStep, stepOpen, provider: 'acp-opencode', liveSessions, pendingBackgroundIds: [...backgroundJobs] })
-                seen.add(message.id)
-                mapping.mirrorOpenSeen = [...seen]
+                let isFinal = false
+                await journaledEffect({
+                  type: 'append-step',
+                  ocId,
+                  dshId,
+                  effect: async () => {
+                    const outcome = await appendStep(ctx, dshId, message, { turn: mapping.mirrorOpenTurn, step: openStep, stepOpen, provider: 'acp-opencode', liveSessions, pendingBackgroundIds: [...backgroundJobs], report: true })
+                    const value = outcome && typeof outcome === 'object' && 'value' in outcome ? outcome.value : outcome
+                    isFinal = Boolean(value)
+                    seen.add(message.id)
+                    mapping.mirrorOpenSeen = [...seen]
+                    if (isFinal) {
+                      mapping.lastMirroredMessageId = message.id
+                      mapping.lastMirroredAt = message.time && Number.isFinite(message.time.created) ? message.time.created : Date.now()
+                      delete mapping.mirrorOpenTurn
+                      delete mapping.mirrorOpenStep
+                      delete mapping.mirrorStepOpen
+                      delete mapping.mirrorOpenSeen
+                    } else {
+                      openStep += 1
+                      stepOpen = false
+                      mapping.mirrorOpenStep = openStep
+                      mapping.mirrorStepOpen = false
+                    }
+                    return outcome
+                  },
+                  wrote: (outcome) => {
+                    const explicit = reportedWrote(outcome)
+                    return explicit === undefined ? true : explicit
+                  },
+                  snapshots: () => [{ ocId, draft: mapping }],
+                  map,
+                })
                 dirty = true
                 if (isFinal) {
-                  mapping.lastMirroredMessageId = message.id
-                  mapping.lastMirroredAt = message.time && Number.isFinite(message.time.created) ? message.time.created : Date.now()
-                  delete mapping.mirrorOpenTurn
-                  delete mapping.mirrorOpenStep
-                  delete mapping.mirrorStepOpen
-                  delete mapping.mirrorOpenSeen
-                  logger.info?.(`[opencode-native] final mirrored step ${openStep} closed turn ${mapping.mirrorOpenTurn} ${ocId} -> ${dshId}`)
+                  logger.info?.(`[opencode-native] final mirrored step ${mapping.mirrorOpenStep ?? openStep} closed turn ${ocId} -> ${dshId}`)
                   if (releaseLiveSession(dshId, liveSessions)) await republishNativeRow(ctx, dshId, logger)
                   break
                 }
-                openStep += 1
-                stepOpen = false
-                mapping.mirrorOpenStep = openStep
-                mapping.mirrorStepOpen = false
                 logger.info?.(`[opencode-native] live mirrored tool step -> turn ${mapping.mirrorOpenTurn} step ${openStep - 1} ${ocId} -> ${dshId}`)
               } else if (message.type === 'idle') {
-            await closeOpenTurn(ctx, dshId, { turn: mapping.mirrorOpenTurn, step: openStep, stepOpen, liveSessions, pendingBackgroundIds: [...backgroundJobs] })
+                await journaledEffect({
+                  type: 'close-turn',
+                  ocId,
+                  dshId,
+                  effect: async () => {
+                    const outcome = await closeOpenTurn(ctx, dshId, { turn: mapping.mirrorOpenTurn, step: openStep, stepOpen, liveSessions, pendingBackgroundIds: [...backgroundJobs], report: true })
+                    if (reportedWrote(outcome) !== false) {
+                      mapping.lastMirroredMessageId = message.id
+                      mapping.lastMirroredAt = message.time && Number.isFinite(message.time.created) ? message.time.created : Date.now()
+                      delete mapping.mirrorOpenTurn
+                      delete mapping.mirrorOpenStep
+                      delete mapping.mirrorStepOpen
+                      delete mapping.mirrorOpenSeen
+                    }
+                    return outcome
+                  },
+                  wrote: (outcome) => {
+                    const explicit = reportedWrote(outcome)
+                    return explicit === undefined ? true : explicit
+                  },
+                  snapshots: () => [{ ocId, draft: mapping }],
+                  map,
+                })
                 if (releaseLiveSession(dshId, liveSessions)) await republishNativeRow(ctx, dshId, logger)
-                mapping.lastMirroredMessageId = message.id
-                mapping.lastMirroredAt = message.time && Number.isFinite(message.time.created) ? message.time.created : Date.now()
-                delete mapping.mirrorOpenTurn
-                delete mapping.mirrorOpenStep
-                delete mapping.mirrorStepOpen
-                delete mapping.mirrorOpenSeen
                 dirty = true
                 logger.info?.(`[opencode-native] idle closed live mirrored turn ${ocId} -> ${dshId}`)
                 break
@@ -910,16 +1247,33 @@ export function createMirrorWorker({
             // Cursor fell out of the recent window. Never jump to the newest
             // message; use the full history to mirror everything after the old
             // cursor (including assistant replies that are already settled).
-            if (await mirrorFullRange(mapping, dshId, ocId, liveSessions)) dirty = true
+            if (await mirrorFullRange(mapping, dshId, ocId, liveSessions, map)) dirty = true
             continue
           }
           if (result.messages.length > 0) {
             for (const message of result.messages) {
               for (const job of runningBackgroundJobsFromMessage(message)) queueBackgroundChild(job, ocId)
             }
-            await append(ctx, dshId, result.messages, { provider: 'acp-opencode' })
-            mapping.lastMirroredMessageId = result.cursor
-            if (result.lastMirroredAt) mapping.lastMirroredAt = result.lastMirroredAt
+            await journaledEffect({
+              type: 'append',
+              ocId,
+              dshId,
+              effect: async () => {
+                const outcome = await append(ctx, dshId, result.messages, { provider: 'acp-opencode', report: true })
+                if (reportedWrote(outcome) !== false) {
+                  mapping.lastMirroredMessageId = result.cursor
+                  if (result.lastMirroredAt) mapping.lastMirroredAt = result.lastMirroredAt
+                }
+                return outcome
+              },
+              wrote: (outcome) => {
+                const explicit = reportedWrote(outcome)
+                if (explicit !== undefined) return explicit
+                return !(outcome === 0 || outcome === false || outcome === null)
+              },
+              snapshots: () => [{ ocId, draft: mapping }],
+              map,
+            })
             dirty = true
             logger.info?.(`[opencode-native] mirrored ${result.messages.length} external messages ${ocId} -> ${dshId}`)
           } else {
@@ -948,12 +1302,33 @@ export function createMirrorWorker({
                   else delete mapping.mirrorBackgroundJobs
                 }
               }
-              const turn = await openTurn(ctx, dshId, starter, { provider: 'acp-opencode', liveSessions })
+              let turn = null
+              await journaledEffect({
+                type: 'open-turn',
+                ocId,
+                dshId,
+                effect: async () => {
+                  const outcome = await openTurn(ctx, dshId, starter, { provider: 'acp-opencode', liveSessions, report: true })
+                  const value = outcome && typeof outcome === 'object' && 'value' in outcome ? outcome.value : outcome
+                  if (Number.isInteger(value)) {
+                    turn = value
+                    mapping.mirrorOpenTurn = value
+                    mapping.mirrorOpenStep = 1
+                    mapping.mirrorStepOpen = !syntheticWake
+                    mapping.mirrorOpenSeen = []
+                  }
+                  return outcome
+                },
+                wrote: (outcome) => {
+                  const explicit = reportedWrote(outcome)
+                  if (explicit !== undefined) return explicit
+                  const value = outcome && typeof outcome === 'object' && 'value' in outcome ? outcome.value : outcome
+                  return Number.isInteger(value)
+                },
+                snapshots: () => [{ ocId, draft: mapping }],
+                map,
+              })
               if (Number.isInteger(turn)) {
-                mapping.mirrorOpenTurn = turn
-                mapping.mirrorOpenStep = 1
-                mapping.mirrorStepOpen = !syntheticWake
-                mapping.mirrorOpenSeen = []
                 dirty = true
                 logger.info?.(`[opencode-native] opened live mirrored ${syntheticWake ? 'background continuation' : 'turn'} ${turn} ${ocId} -> ${dshId}`)
               }
@@ -963,6 +1338,7 @@ export function createMirrorWorker({
           }
         } catch (error) {
           if (disposed) break
+          if (isJournalBlocking(error) || isAtomicWriteError(error)) throw error
           const detail = error instanceof Error ? `${error.message}\n${error.stack || ''}` : String(error)
           logger.warn?.(`[opencode-native] mirror ${ocId} failed: ${error instanceof Error ? error.message : String(error)}`)
           try {
@@ -977,12 +1353,28 @@ export function createMirrorWorker({
         if (catalogued > 0) dirty = true
       }
       if (dirty && !disposed) {
-        await saveSessionMap(map, mapFile, env)
+        await saveSessionMap(map, mapFile, env, mapOptions)
         traceImport(env, 'mirror.saved', { size: map.size })
         dirty = false
       }
       kickChildImports(map)
       })
+    } catch (error) {
+      if (error instanceof MirrorJournalBusyError) {
+        traceImport(env, 'mirror.tick.defer-busy-journal', {})
+        return
+      }
+      if (!isJournalBlocking(error) && !isAtomicWriteError(error)) throw error
+      lastPersistenceError = error
+      if (error instanceof MirrorJournalUnresolvedError || error instanceof MirrorJournalReadError) {
+        journalBlocked = true
+        journalBlockedReason = error instanceof Error ? error.message : String(error)
+      }
+      try {
+        const message = error instanceof Error ? error.message : String(error)
+        logger.error?.(`[opencode-native] mirror persistence suspended: ${message}`)
+        logger.warn?.(`[opencode-native] mirror persistence suspended: ${message}`)
+      } catch { /* diagnostics must not mask the recovery state */ }
     } finally {
       running = false
       traceImport(env, 'mirror.tick.end', {})
@@ -992,20 +1384,109 @@ export function createMirrorWorker({
 
   return {
     tick,
+    journalStatus() {
+      return {
+        enabled: journalEnabled,
+        blocked: journalBlocked,
+        reason: journalBlockedReason,
+        lastPersistenceError: lastPersistenceError instanceof Error ? lastPersistenceError.message : lastPersistenceError,
+        lastPersistenceCode: lastPersistenceError && typeof lastPersistenceError === 'object' ? lastPersistenceError.code ?? null : null,
+      }
+    },
+    async runRootImport(openCodeSessionId, effect) {
+      if (!journalEnabled) return effect()
+      try {
+        const map = await loadSessionMap(mapFile, env)
+        const outcome = await journaledEffect({
+          type: 'import-root',
+          ocId: openCodeSessionId,
+          dshId: map.get(openCodeSessionId)?.dshSessionId || dshSessionIdFor(openCodeSessionId),
+          effect: async () => {
+            const effectOutcome = await effect()
+            const latest = await loadSessionMap(mapFile, env)
+            map.clear()
+            for (const [id, value] of latest) map.set(id, value)
+            return effectOutcome
+          },
+          unknown: (outcome) => Boolean(outcome && outcome.results && outcome.results.failed > 0),
+          wrote: (outcome) => outcome !== null && outcome !== false,
+          snapshots: () => [{ ocId: openCodeSessionId, draft: map.get(openCodeSessionId) }],
+          map,
+        })
+        journalBlocked = false
+        journalBlockedReason = null
+        return outcome
+      } catch (error) {
+        lastPersistenceError = error
+        if (isJournalBlocking(error) || isAtomicWriteError(error)) {
+          journalBlocked = true
+          journalBlockedReason = error instanceof Error ? error.message : String(error)
+          logger.error?.(`[opencode-native] root import ${openCodeSessionId} persistence suspended: ${journalBlockedReason}`)
+        }
+        throw error
+      }
+    },
+    async runCleanupEffect(effect) {
+      if (!journalEnabled) return effect()
+      try {
+        const before = await loadSessionMap(mapFile, env)
+        const entries = [...before.values()]
+        if (entries.length === 0) return effect()
+        return await journaledEffect({
+          type: 'cleanup',
+          ocId: entries[0].openCodeSessionId,
+          dshId: entries[0].dshSessionId,
+          effect: async () => effect(),
+          unknown: (outcome) => Boolean(outcome && Array.isArray(outcome.results) && outcome.results.some((result) => result && (result.deleted === false || (Array.isArray(result.warnings) && result.warnings.length > 0)))),
+          wrote: (outcome) => !(outcome && outcome.skipped === true),
+          snapshots: () => entries.map((mapping) => ({ ocId: mapping.openCodeSessionId, draft: null })),
+          map: new Map(),
+        })
+      } catch (error) {
+        lastPersistenceError = error
+        if (isJournalBlocking(error) || isAtomicWriteError(error)) {
+          journalBlocked = true
+          journalBlockedReason = error instanceof Error ? error.message : String(error)
+          logger.error?.(`[opencode-native] uninstall cleanup persistence suspended: ${journalBlockedReason}`)
+        }
+        throw error
+      }
+    },
     async releaseNativeSession(dshSessionId) {
       if (!releaseLiveSession(dshSessionId, liveSessions)) return false
       await republishNativeRow(ctx, dshSessionId, logger)
       return true
     },
     async drain() {
-      await Promise.allSettled([...activeChildImports.values()].map((entry) => entry.task))
+      while (activeChildImports.size > 0) {
+        const tasks = [...activeChildImports.values()].map((entry) => entry.task)
+        await Promise.allSettled(tasks)
+      }
     },
     start() {
       if (timer !== null || disposed) return
-      timer = setInterval(() => { void tick() }, intervalMs)
+      const launchTick = () => {
+        const pending = Promise.resolve().then(() => tick())
+        tickPromise = pending
+        void pending.catch((error) => {
+          lastPersistenceError = error
+          logger.warn?.(`[opencode-native] background mirror tick failed: ${error instanceof Error ? error.message : String(error)}`)
+        }).finally(() => {
+          if (tickPromise === pending) tickPromise = null
+        })
+        return pending
+      }
+      timer = setInterval(launchTick, intervalMs)
       timer.unref?.()
-      void runEventLoop()
-      void tick()
+      const loop = runEventLoop()
+      eventLoopPromise = loop
+      void loop.catch((error) => {
+        lastPersistenceError = error
+        logger.warn?.(`[opencode-native] event loop stopped: ${error instanceof Error ? error.message : String(error)}`)
+      }).finally(() => {
+        if (eventLoopPromise === loop) eventLoopPromise = null
+      })
+      launchTick()
     },
     stop() {
       disposed = true
@@ -1013,6 +1494,7 @@ export function createMirrorWorker({
       timer = null
       unsubscribe()
       try { eventAbort?.abort() } catch { /* ignore */ }
+      try { eventWake?.() } catch { /* ignore */ }
       for (const id of [...liveSessions.keys()]) releaseLiveSession(id, liveSessions)
       for (const entry of activeChildImports.values()) {
         try { entry.controller.abort() } catch { /* ignore */ }
@@ -1020,7 +1502,9 @@ export function createMirrorWorker({
     },
     async stopAndWait() {
       this.stop()
-      if (running) await new Promise((resolve) => idleWaiters.push(resolve))
+      if (tickPromise) await tickPromise.catch(() => {})
+      if (eventLoopPromise) await eventLoopPromise.catch(() => {})
+      await this.drain()
     },
   }
 }
