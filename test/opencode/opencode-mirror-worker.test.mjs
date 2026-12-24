@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createMirrorWorker } from '../../src/opencode/mirror-worker.js'
+import { appendExternalMessages, createMirrorWorker } from '../../src/opencode/mirror-worker.js'
 import { loadSessionMap, saveSessionMap } from '../../src/opencode/session-map.js'
 import { notifyAcpTurnSettled, notifyAcpTurnStarted } from '../../src/mirror-events.js'
 
@@ -100,6 +100,59 @@ test('long external turn opens live with user message, then closes once with agg
     recent = [doneIdle, assistantDone, user, oldIdle]
     recent = [doneIdle, assistantDone, toolDone, user, oldIdle]
     await worker.tick()
+    assert.deepEqual(events, ['open:u1', 'step:tool:5:1:open', 'step:a2:5:2:new'])
+    saved = (await loadSessionMap(undefined, env)).get(oc)
+    assert.equal(saved.mirrorOpenTurn, undefined)
+    assert.equal(saved.lastMirroredMessageId, 'a2')
+    await worker.tick()
+    saved = (await loadSessionMap(undefined, env)).get(oc)
+    assert.equal(saved.lastMirroredMessageId, 'end')
+    worker.stop()
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('external turn first observed after its first assistant settled still opens live and backfills the step', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-mirror-'))
+  const env = { ...process.env, DSH_HOME: dir }
+  try {
+    const oc = 'ses_lateopen'
+    const oldIdle = { id: 'old', type: 'idle', time: { created: 1 } }
+    await saveSessionMap(new Map([[oc, { openCodeSessionId: oc, dshSessionId: 'dsh-late', agentId: 'opencode', cwd: 'C:\\w', status: 'active', lastMirroredMessageId: 'old' }]]), undefined, env)
+    const user = { id: 'u1', type: 'user', time: { created: 10 } }
+    // The worker's first poll already sees a SETTLED tool step: the live-open
+    // window (before any assistant settles) was missed because the mirror tick
+    // is slower than the first tool call. It must still open the turn and
+    // backfill the settled step instead of batching the whole turn at idle.
+    const toolDone = { id: 'tool', type: 'assistant', time: { created: 20, completed: 25 }, finish: 'tool-calls' }
+    const assistantDone = { id: 'a2', type: 'assistant', time: { created: 30, completed: 35 }, finish: 'stop' }
+    const doneIdle = { id: 'end', type: 'idle', time: { created: 40 } }
+    let recent = [toolDone, user, oldIdle]
+    const events = []
+    const worker = createMirrorWorker({
+      ctx: { logger: { info() {}, warn() {} }, sessions: { get: () => ({ snapshotEvents: () => [] }) } }, env,
+      client: { async getRecentMessages() { return recent } },
+      append: async () => { events.push('complete') },
+      openTurn: async (_ctx, _id, message) => { events.push('open:' + message.id); return 5 },
+      appendStep: async (_ctx, _id, message, opts) => {
+        events.push('step:' + message.id + ':' + opts.turn + ':' + opts.step + ':' + (opts.stepOpen ? 'open' : 'new'))
+        return message.finish === 'stop'
+      },
+    })
+    await worker.tick()
+    // Opened immediately on the first poll despite the already-settled assistant.
+    assert.deepEqual(events, ['open:u1'])
+    let saved = (await loadSessionMap(undefined, env)).get(oc)
+    assert.equal(saved.mirrorOpenTurn, 5)
+    assert.equal(saved.lastMirroredMessageId, 'old')
+    await worker.tick()
+    // The settled tool step is backfilled into the open turn, not batched at idle.
+    assert.deepEqual(events, ['open:u1', 'step:tool:5:1:open'])
+    saved = (await loadSessionMap(undefined, env)).get(oc)
+    assert.equal(saved.mirrorOpenStep, 2)
+    assert.equal(Boolean(saved.mirrorStepOpen), false)
+    recent = [doneIdle, assistantDone, toolDone, user, oldIdle]
+    await worker.tick()
+    // Final assistant closes the turn; the backfilled step is not duplicated.
     assert.deepEqual(events, ['open:u1', 'step:tool:5:1:open', 'step:a2:5:2:new'])
     saved = (await loadSessionMap(undefined, env)).get(oc)
     assert.equal(saved.mirrorOpenTurn, undefined)
@@ -490,6 +543,80 @@ test('cold session defers external streaming until the turn settles and writes o
     saved = (await loadSessionMap(undefined, env)).get(oc)
     assert.equal(saved.mirrorOpenTurn, undefined)
     assert.equal(saved.lastMirroredMessageId, 'idle-cold')
+    worker.stop()
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('metadata-only batch (idle) still advances the durable cursor without writing native events', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-meta-cursor-'))
+  const env = { ...process.env, DSH_HOME: dir }
+  try {
+    const oc = 'ses_meta_cursor'
+    await saveSessionMap(new Map([[oc, { openCodeSessionId: oc, dshSessionId: 'dsh-meta-cursor', agentId: 'opencode', cwd: 'C:\\w', status: 'active', lastMirroredMessageId: 'old' }]]), undefined, env)
+    const nativeEvents = []
+    // A lone `idle` after the cursor translates to zero native events, so the
+    // real append reports wrote:false. The cursor must still advance past the
+    // metadata boundary instead of re-processing the same batch forever.
+    const recent = [
+      { id: 'idle-new', type: 'idle', time: { created: 30 } },
+      { id: 'old', type: 'idle', time: { created: 10 } },
+    ]
+    const worker = createMirrorWorker({
+      ctx: {
+        logger: { info() {}, warn() {} },
+        sessions: {
+          get: () => ({ snapshotEvents: () => nativeEvents, append: (type, payload) => { nativeEvents.push({ type, payload }) } }),
+          flush: async () => {},
+        },
+      },
+      env,
+      client: { async getRecentMessages() { return recent } },
+      append: appendExternalMessages,
+    })
+    await worker.tick()
+    assert.deepEqual(nativeEvents, []) // no native side effect for a pure metadata batch
+    const map = await loadSessionMap(undefined, env)
+    assert.equal(map.get(oc).lastMirroredMessageId, 'idle-new')
+    assert.equal(map.get(oc).lastMirroredAt, 30)
+    worker.stop()
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('a compaction record between the cursor and the next idle does not stall mirroring', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-compaction-'))
+  const env = { ...process.env, DSH_HOME: dir }
+  try {
+    const oc = 'ses_compaction'
+    await saveSessionMap(new Map([[oc, { openCodeSessionId: oc, dshSessionId: 'dsh-compaction', agentId: 'opencode', cwd: 'C:\\w', status: 'active', lastMirroredMessageId: 'idle1' }]]), undefined, env)
+    const nativeEvents = []
+    // Newest-first. `compaction` sits between the cursor and the settled
+    // assistant reply; before the fix it blocked advanceCursor and froze the
+    // cursor, leaving every later message unmirrored.
+    const recent = [
+      { id: 'idle2', type: 'idle', time: { created: 90 } },
+      { id: 'a-stop', type: 'assistant', finish: 'stop', time: { created: 80, completed: 85 }, content: [{ type: 'text', text: 'done' }] },
+      { id: 'comp', type: 'compaction', time: { created: 70 } },
+      { id: 'u1', type: 'user', time: { created: 60 }, text: 'hello' },
+      { id: 'idle1', type: 'idle', time: { created: 50 } },
+    ]
+    const worker = createMirrorWorker({
+      ctx: {
+        logger: { info() {}, warn() {} },
+        sessions: {
+          get: () => ({ snapshotEvents: () => nativeEvents, append: (type, payload) => { nativeEvents.push({ type, payload }) } }),
+          flush: async () => {},
+        },
+      },
+      env,
+      client: { async getRecentMessages() { return recent } },
+      append: appendExternalMessages,
+    })
+    await worker.tick()
+    const types = nativeEvents.map((event) => event.type)
+    assert.ok(types.includes('user/message'), 'user message mirrored past the compaction record')
+    assert.ok(types.includes('assistant/message'), 'assistant reply mirrored past the compaction record')
+    const map = await loadSessionMap(undefined, env)
+    assert.equal(map.get(oc).lastMirroredMessageId, 'idle2')
     worker.stop()
   } finally { await rm(dir, { recursive: true, force: true }) }
 })

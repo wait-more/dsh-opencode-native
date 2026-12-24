@@ -840,7 +840,7 @@ export function createMirrorWorker({
     if (fresh.length > 0) {
       const result = advanceCursor(all, mapping.lastMirroredMessageId)
       if (result.messages && result.messages.length > 0) {
-        await journaledEffect({
+        const appendOutcome = await journaledEffect({
           type: 'append',
           ocId,
           dshId,
@@ -860,6 +860,13 @@ export function createMirrorWorker({
           snapshots: () => [{ ocId, draft: mapping }],
           map,
         })
+        if (reportedWrote(appendOutcome) === false) {
+          // Pure metadata batch during a full resync: no receipt was created,
+          // so consume the boundary here as well. Same safety argument as the
+          // incremental append path: a failed save only repeats a no-op.
+          mapping.lastMirroredMessageId = result.cursor
+          if (result.lastMirroredAt) mapping.lastMirroredAt = result.lastMirroredAt
+        }
         return true
       }
     }
@@ -1254,7 +1261,7 @@ export function createMirrorWorker({
             for (const message of result.messages) {
               for (const job of runningBackgroundJobsFromMessage(message)) queueBackgroundChild(job, ocId)
             }
-            await journaledEffect({
+            const appendOutcome = await journaledEffect({
               type: 'append',
               ocId,
               dshId,
@@ -1274,6 +1281,17 @@ export function createMirrorWorker({
               snapshots: () => [{ ocId, draft: mapping }],
               map,
             })
+            if (reportedWrote(appendOutcome) === false) {
+              // A pure metadata batch (e.g. a lone `idle`) translates to zero
+              // native events: the journaled effect reports wrote:false and no
+              // receipt is created, so the in-effect cursor update above never
+              // runs. Consume the metadata boundary here so the cursor does not
+              // stall re-processing the same batch forever. This advance is safe
+              // even if persistence fails: the next round repeats a harmless
+              // no-op, never a duplicated native write.
+              mapping.lastMirroredMessageId = result.cursor
+              if (result.lastMirroredAt) mapping.lastMirroredAt = result.lastMirroredAt
+            }
             dirty = true
             logger.info?.(`[opencode-native] mirrored ${result.messages.length} external messages ${ocId} -> ${dshId}`)
           } else {
@@ -1281,18 +1299,20 @@ export function createMirrorWorker({
             const starter = Array.isArray(fresh)
               ? fresh.find((message) => message && (message.type === 'user' || (message.type === 'synthetic' && backgroundCompletionHint(message))))
               : null
-            // Only open a live native turn while the model has not produced any
-            // assistant message yet. If assistant/tool content already exists
-            // (settled or streaming), wait for advanceCursor to emit a complete
-            // turn or its explicit open-turn path; opening a bare user turn here
-            // leaves an empty native turn that DSH later marks as interrupted.
-            const hasAssistant = Array.isArray(fresh) && fresh.some((message) => message && message.type === 'assistant' && Boolean(message.finish || (message.time && message.time.completed)))
+            // This branch only runs while advanceCursor has no settled boundary
+            // (an external turn is still in flight). Open the live native turn
+            // now with the user message; settled assistant steps are backfilled
+            // into that single open turn via appendStep on following ticks, so
+            // the turn streams in real time instead of batching at idle. Even a
+            // turn whose first assistant settled before this tick saw it is
+            // replayed as steps inside the open turn — never duplicated, never
+            // split into extra completed rows.
             // A cold Session opened with mode:'write' auto-closes any existing
             // open turn as interrupted. Only stream an open native turn while
             // DSH has this Session live; a cold external turn is written once
             // as a completed turn after OpenCode reaches a settled boundary.
             const liveForOpenTurn = Boolean(ctx?.sessions?.get?.(dshId))
-            if (starter && (starter.type === 'synthetic' || !hasAssistant) && liveForOpenTurn) {
+            if (starter && liveForOpenTurn) {
               const syntheticWake = starter.type === 'synthetic'
               if (syntheticWake) {
                 const completedId = backgroundJobIdOf(starter)

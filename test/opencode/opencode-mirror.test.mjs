@@ -60,6 +60,24 @@ test('settled rules cover user, completed assistant, error assistant and idle', 
   assert.equal(isSettledExternalMessage({ type: 'synthetic' }), true)
   assert.equal(isSettledExternalMessage({ type: 'model-switched' }), true)
   assert.equal(isSettledExternalMessage({ type: 'system' }), true)
+  assert.equal(isSettledExternalMessage({ type: 'compaction' }), true)
+})
+
+test('compaction metadata cannot block the cursor and the full turn mirrors to the next idle', () => {
+  const newestFirst = [
+    { id: 'idle2', type: 'idle', time: { created: 90 } },
+    { id: 'a-stop', type: 'assistant', finish: 'stop', time: { created: 80, completed: 85 } },
+    { id: 'a-tool', type: 'assistant', finish: 'tool-calls', time: { created: 70, completed: 75 } },
+    { id: 'comp', type: 'compaction', time: { created: 60 } },
+    { id: 'u1', type: 'user', time: { created: 50 } },
+    { id: 'ms', type: 'model-switched', time: { created: 40 } },
+    { id: 'idle1', type: 'idle', time: { created: 30 } },
+  ]
+  const out = advanceCursor(newestFirst, 'idle1')
+  assert.deepEqual(out.messages.map((m) => m.id), ['ms', 'u1', 'comp', 'a-tool', 'a-stop', 'idle2'])
+  assert.equal(out.cursor, 'idle2')
+  assert.equal(out.complete, true)
+  assert.equal(out.lastMirroredAt, 90)
 })
 
 test('system metadata after the cursor cannot block assistant mirroring', () => {
