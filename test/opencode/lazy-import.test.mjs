@@ -140,6 +140,23 @@ test('import retry selection returns due failures and rows that never got a retr
   assert.deepEqual(dueImportRetries(map, now), ['fresh', 'due', 'errorDue', 'pendingNoRetry'])
 })
 
+test('import retry selection re-enqueues active sessions stranded by a dropped mirror restore', () => {
+  const now = 1_000
+  const map = new Map([
+    // Active but still flagged mirrorHidden: archived by a plugin unload whose
+    // load-time restore never ran. These must be re-enqueued to self-heal.
+    ['strandedNoRetry', { status: 'active', mirrorHidden: true }],
+    ['strandedDue', { status: 'active', mirrorHidden: true, nextImportAt: 900 }],
+    ['strandedFuture', { status: 'active', mirrorHidden: true, nextImportAt: 1_500 }],
+    // A healthy active session is never re-enqueued.
+    ['healthy', { status: 'active' }],
+    // Non-active hidden rows and subagents stay out (not stranded restores).
+    ['hiddenNonActive', { status: 'hydrating', mirrorHidden: true, nextImportAt: 1 }],
+    ['hiddenSubagent', { status: 'active', kind: 'subagent', mirrorHidden: true }],
+  ])
+  assert.deepEqual(dueImportRetries(map, now), ['strandedNoRetry', 'strandedDue'])
+})
+
 test('bounded concurrent hydration runs multiple roots without exceeding the configured limit', async () => {
   let activeNow = 0
   let maxActive = 0

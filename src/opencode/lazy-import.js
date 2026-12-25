@@ -8,7 +8,19 @@ import { mergeDiscovered, loadSessionMap, saveSessionMap } from './session-map.j
 export function dueImportRetries(map, now = Date.now()) {
   const ids = []
   for (const [ocId, mapping] of map) {
-    if (!mapping || mapping.kind === 'subagent' || mapping.mirrorHidden) continue
+    if (!mapping || mapping.kind === 'subagent') continue
+    if (mapping.status === 'active') {
+      // An active session still flagged mirrorHidden was archived by a plugin
+      // unload and its load-time restore was dropped (a transient journal
+      // block, or a reload that raced the recovery). Re-enqueue it so the
+      // recovery timer restores it instead of stranding it; the restore clears
+      // mirrorHidden, which ends the retry. Non-active hidden rows stay hidden.
+      if (!mapping.mirrorHidden) continue
+      const retryAt = mapping.nextImportAt === undefined || mapping.nextImportAt === null || mapping.nextImportAt === '' ? 0 : Number(mapping.nextImportAt)
+      if (Number.isFinite(retryAt) && retryAt <= now) ids.push(ocId)
+      continue
+    }
+    if (mapping.mirrorHidden) continue
     if (mapping.status !== 'error' && mapping.status !== 'pending' && mapping.status !== 'hydrating') continue
     // Missing nextImportAt means "no retry deadline has been set yet". Those
     // rows may have been dropped from the initial queue (for example after a

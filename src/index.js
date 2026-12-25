@@ -299,12 +299,13 @@ export function apply(ctx) {
       importOne: async (id, { signal }) => {
         if (mirrorWorker.journalStatus().blocked) {
           // The entry was already removed from the import queue. Schedule a
-          // later retry so a real unresolved intent does not silently strand
-          // it in hydrating forever.
+          // later retry so neither a real unresolved intent (non-active) nor an
+          // active session whose mirror restore was dropped (mirrorHidden) is
+          // silently stranded forever; dueImportRetries picks both up.
           try {
             const map = await loadSessionMap(undefined, process.env)
             const mapping = map.get(id)
-            if (mapping && mapping.status !== 'active') {
+            if (mapping && (mapping.status !== 'active' || mapping.mirrorHidden)) {
               mapping.nextImportAt = Date.now() + 15000
               await saveSessionMap(map, undefined, process.env)
             }
