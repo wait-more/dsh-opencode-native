@@ -210,8 +210,19 @@ export async function closeExternalOpenTurn(ctx, dshSessionId, { turn, step, ste
   }, liveSessions)
 }
 
+/** Event types whose arrival triggers an immediate, targeted mirror sync. */
+const SESSION_SYNC_EVENT_TYPES = new Set([
+  'session.execution.started',
+  'session.execution.succeeded',
+  'session.execution.failed',
+  'session.step.ended',
+])
+
+/** Shell lifecycle events; dispatched to the shell observer, not the message mirror. */
+const SHELL_EVENT_TYPES = new Set(['shell.created', 'shell.exited', 'shell.deleted'])
+
 export function createMirrorWorker({
-  ctx, client, env = process.env, logger = ctx?.logger ?? console, intervalMs = 1500, mapFile, mapOptions = {}, journalOptions = {}, journal = true,
+  ctx, client, env = process.env, logger = ctx?.logger ?? console, intervalMs = 30000, mapFile, mapOptions = {}, journalOptions = {}, journal = true,
   append = appendExternalMessages,
   openTurn = appendExternalTurnStart,
   finishTurn = appendExternalTurnFinish,
@@ -228,6 +239,10 @@ export function createMirrorWorker({
   childPollEveryTicks = 4,
   eventRetryMs = 3000,
   pendingImportRetryMs = 2000,
+  eventSyncDebounceMs = 200,
+  heartbeatTimeoutMs = 45000,
+  onShellEvent = null,
+  onSessionLifecycle = null,
 }) {
   let timer = null
   let running = false
@@ -249,6 +264,12 @@ export function createMirrorWorker({
   const liveSessions = new Map()
   const acpActive = new Set()
   const skipDshTurn = new Map()
+  // Event-driven immediate sync: OpenCode sessions that emitted a mirror-relevant
+  // event and await a targeted syncSession call. Debounced per burst; the sync
+  // shares syncSession and the map lock with the reconcile tick.
+  const pendingEventSync = new Set()
+  let eventSyncTimer = null
+  let eventSyncRunning = false
   const unsubscribe = subscribeAcpTurns((event) => {
     const id = typeof event?.dshSessionId === 'string' ? event.dshSessionId : ''
     if (!id) return
@@ -321,6 +342,10 @@ export function createMirrorWorker({
   async function journaledEffect({ type, ocId, dshId, detail = null, effect, noEffectError, wrote, unknown, snapshots, map }) {
     if (!journalEnabled) return effect()
     const journal = await loadJournal()
+    // Event-driven sync bypasses the tick's recoverJournal preamble, so make the
+    // journal self-sufficient here. load() is memoized: a no-op once the tick
+    // (or an earlier effect) has already loaded it.
+    await journal.load()
     let tx
     try {
       tx = await journal.begin({ type, ocId, dshId, detail })
@@ -416,22 +441,125 @@ export function createMirrorWorker({
     })
   }
 
+  /**
+   * Schedule a debounced, targeted sync of sessions that emitted mirror-relevant
+   * events. A burst (e.g. step.ended adjacent to execution.succeeded) collapses
+   * into one sync per session; the sync shares syncSession and the map lock with
+   * the reconcile tick, so it can never write a session concurrently with it.
+   */
+  function scheduleEventSync() {
+    if (disposed || eventSyncTimer !== null) return
+    eventSyncTimer = setTimeout(() => {
+      eventSyncTimer = null
+      void runEventSync()
+    }, eventSyncDebounceMs)
+    eventSyncTimer.unref?.()
+  }
+
+  async function runEventSync() {
+    if (eventSyncRunning || disposed || pendingEventSync.size === 0) return
+    eventSyncRunning = true
+    try {
+      await withSessionMapLock(async () => {
+        const map = await loadSessionMap(mapFile, env)
+        const state = { map, dirty: false }
+        const batch = [...pendingEventSync]
+        pendingEventSync.clear()
+        for (const ocId of batch) {
+          if (disposed) break
+          const mapping = map.get(ocId)
+          if (!mapping) continue
+          if (await syncSession(ocId, mapping, state, true) === 'stop') break
+        }
+        if (state.dirty && !disposed) await saveSessionMap(map, mapFile, env, mapOptions)
+      })
+    } catch (error) {
+      // Best-effort: anything a failed event sync misses is recovered by the
+      // reconcile tick, so this path never escalates to journal-blocking errors.
+      if (!isJournalBlocking(error) && !isAtomicWriteError(error)) {
+        logger.warn?.(`[opencode-native] event sync failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    } finally {
+      eventSyncRunning = false
+      if (pendingEventSync.size > 0 && !disposed) scheduleEventSync()
+    }
+  }
+
+  /** Wake the reconcile tick immediately (lifecycle events, connect, reconnect). */
+  function requestTick() {
+    if (disposed) return Promise.resolve()
+    const pending = Promise.resolve().then(() => tick())
+    tickPromise = pending
+    void pending.catch((error) => {
+      lastPersistenceError = error
+      logger.warn?.(`[opencode-native] background mirror tick failed: ${error instanceof Error ? error.message : String(error)}`)
+    }).finally(() => {
+      if (tickPromise === pending) tickPromise = null
+    })
+    return pending
+  }
+
+  function notifySessionLifecycle() {
+    if (typeof onSessionLifecycle !== 'function') return
+    try { onSessionLifecycle() } catch { /* observer cannot break the event loop */ }
+  }
+
+  function dispatchEvent(event) {
+    if (!event || typeof event.type !== 'string') return
+    const type = event.type
+    if (SHELL_EVENT_TYPES.has(type)) {
+      if (typeof onShellEvent === 'function') {
+        try { onShellEvent(event) } catch { /* observer cannot break the event loop */ }
+      }
+      return
+    }
+    const sessionID = typeof event.sessionID === 'string' ? event.sessionID : ''
+    if (!sessionID) return
+    if (type === 'session.deleted') {
+      pendingDeletions.add(sessionID)
+      requestTick()
+      notifySessionLifecycle()
+    } else if (type === 'session.created') {
+      if (!event.parentID) pendingImports.set(sessionID, 0)
+      else childDiscoveryRequested = true
+      requestTick()
+      notifySessionLifecycle()
+    } else if (SESSION_SYNC_EVENT_TYPES.has(type)) {
+      pendingEventSync.add(sessionID)
+      scheduleEventSync()
+    }
+  }
+
   async function runEventLoop() {
     while (!disposed) {
       const ac = new AbortController()
       eventAbort = ac
       reconcileRequested = true
+      let lastFrameAt = Date.now()
+      // Dead-connection detection: OpenCode heartbeats (~15s, `: heartbeat`).
+      // A connection silent past heartbeatTimeoutMs is reaped and reconnected;
+      // we never fall back to fast polling while the stream is down.
+      const watchdog = setInterval(() => {
+        if (!disposed && Date.now() - lastFrameAt > heartbeatTimeoutMs) {
+          try { ac.abort() } catch { /* already aborted */ }
+        }
+      }, 10000)
+      watchdog.unref?.()
       try {
-        for await (const event of eventSource({ signal: ac.signal, env })) {
-          if (!event || !event.sessionID) continue
-          if (event.type === 'session.deleted') pendingDeletions.add(event.sessionID)
-          else if (event.type === 'session.created') {
-            if (!event.parentID) pendingImports.set(event.sessionID, 0)
-            else childDiscoveryRequested = true
-          }
+        for await (const event of eventSource({
+          types: null,
+          signal: ac.signal,
+          env,
+          onActivity: () => { lastFrameAt = Date.now() },
+          onReady: () => { reconcileRequested = true; requestTick() },
+        })) {
+          lastFrameAt = Date.now()
+          dispatchEvent(event)
         }
       } catch (error) {
         if (!disposed && !ac.signal.aborted) logger.warn?.(`[opencode-native] event stream disconnected: ${error instanceof Error ? error.message : String(error)}`)
+      } finally {
+        clearInterval(watchdog)
       }
       if (disposed) break
       reconcileRequested = true
@@ -924,6 +1052,342 @@ export function createMirrorWorker({
     return max
   }
 
+  /**
+   * Per-session mirror sync, extracted verbatim from the tick map loop.
+   * Shared by the reconcile tick and the event-driven immediate sync; both
+   * call it under withSessionMapLock. `state` carries the tick-local { map,
+   * dirty }; every other dependency closes over createMirrorWorker scope.
+   * Returns 'stop' when disposed mid-work so the caller breaks its loop.
+   */
+  async function syncSession(ocId, mapping, state, fromEvent = false) {
+    const map = state.map
+    if (disposed) return 'stop'
+    if (!mapping || mapping.status !== 'active' || mapping.mirrorHidden) return
+    // Subagent poll gating is a reconcile-tick load-shedding measure. Event-driven
+    // sync is already targeted (the subagent emitted the event), so it bypasses it.
+    if (!fromEvent && mapping.kind === 'subagent' && pollRound % Math.max(1, childPollEveryTicks) !== 0) {
+      const parent = map.get(mapping.parentOpenCodeSessionId)
+      const runningBackground = Array.isArray(parent?.mirrorBackgroundJobs) && parent.mirrorBackgroundJobs.includes(ocId)
+      if (!runningBackground) return
+    }
+    traceImport(env, 'mirror.mapping.enter', { ocId, dshId: mapping.dshSessionId, status: mapping.status, mirrorHidden: Boolean(mapping.mirrorHidden), mirrorOpenTurn: mapping.mirrorOpenTurn ?? null, skipDsh: skipDshTurn.has(mapping.dshSessionId) })
+    const liveAtEntry = Boolean(ctx?.sessions?.get?.(mapping.dshSessionId))
+    if (Number.isInteger(mapping.mirrorOpenTurn) && !liveAtEntry) {
+      // Opening a cold Session through sessionData.open(mode:'write')
+      // persists synthetic interrupted closers for an existing open turn.
+      // Never write into a cold open mirror turn; wait for DSH to attach.
+      traceImport(env, 'mirror.open-turn.wait-live', { ocId, dshId: mapping.dshSessionId, mirrorOpenTurn: mapping.mirrorOpenTurn })
+      return
+    }
+    if (await recoverStaleOpenTurn(mapping)) {
+      state.dirty = true
+      logger.warn?.(`[opencode-native] dropped stale open mirror turn for ${ocId}`)
+    }
+    traceImport(env, 'mirror.mapping.recovered', { ocId, dshId: mapping.dshSessionId, recovered: mapping.mirrorOpenTurn === undefined })
+    const dshId = mapping.dshSessionId
+    try {
+      // DSH-originated ACP turn: DSH already wrote its own transcript.
+      // Advance past the OpenCode messages it produced, never mirror them.
+      if (skipDshTurn.has(dshId)) {
+        const expectedCursorId = skipDshTurn.get(dshId)
+        traceImport(env, 'mirror.skip-dsh', { ocId, dshId, expectedCursorId: expectedCursorId ?? null, mirrorOpenTurn: mapping.mirrorOpenTurn ?? null })
+        const recent = await client.getRecentMessages(ocId, { limit: 20 })
+        for (const message of recent || []) {
+          for (const job of runningBackgroundJobsFromMessage(message)) queueBackgroundChild(job, ocId)
+        }
+        // Prefer the exact idle observed by the original-server transport.
+        // newer messages may already be OpenCode's background-task wake-up
+        // and must remain eligible for normal external mirroring.
+        const cursorId = expectedCursorId || (recent && recent[0] && recent[0].id) || null
+        if (cursorId && cursorId !== mapping.lastMirroredMessageId) {
+          const found = Array.isArray(recent) ? recent.find((message) => message && message.id === cursorId) : null
+          mapping.lastMirroredMessageId = cursorId
+          mapping.lastMirroredAt = found && found.time && Number.isFinite(found.time.created) ? found.time.created : Date.now()
+          state.dirty = true
+        }
+        skipDshTurn.delete(dshId)
+        return
+      }
+      const agents = typeof ctx?.get === 'function' ? ctx.get('agents') : ctx?.agents
+      const dshAgent = agents?.get?.(dshId) ?? null
+      const phase = dshAgent?.phase?.kind
+      const live = Boolean(ctx?.sessions?.get?.(dshId))
+      const mirrorAllowed = () => canMirrorExternally({
+        agentPhase: agents?.get?.(dshId)?.phase?.kind,
+        dshSessionLive: Boolean(ctx?.sessions?.get?.(dshId)),
+        activeAcpTurn: acpActive.has(dshId),
+      })
+      traceImport(env, 'mirror.allowance', {
+        ocId, dshId,
+        agentPhase: dshAgent?.phase?.kind ?? null,
+        activeAcp: acpActive.has(dshId),
+        dshLive: Boolean(ctx?.sessions?.get?.(dshId)),
+        nativeOpen: nativeSessionHasOpenTurn(dshId),
+        mirrorOpenTurn: mapping.mirrorOpenTurn ?? null,
+        cursor: mapping.lastMirroredMessageId,
+      })
+      if (!mirrorAllowed()) return
+      traceImport(env, 'mirror.openturn.enter', { ocId, dshId, mirrorOpenTurn: mapping.mirrorOpenTurn, nativeOpen: nativeSessionHasOpenTurn(dshId), agentPhase: dshAgent?.phase?.kind, activeAcp: acpActive.has(dshId), dshLive: Boolean(ctx?.sessions?.get?.(dshId)) })
+      const recent = await client.getRecentMessages(ocId, { limit: 200 })
+      if (disposed) return 'stop'
+      // The fetch above is an await point. Re-check immediately before any
+      // write: a phone/desktop message may have started a DSH Agent turn
+      // while the HTTP request was in flight. Writing then would collide
+      // on the same native turn number.
+      if (!mirrorAllowed()) return
+      if (!Number.isInteger(mapping.mirrorOpenTurn) && (dshAgent === null || dshAgent?.phase?.kind === 'idle')) {
+        const adopted = await adoptOpenExternalTurn(mapping, dshId, recent)
+        traceImport(env, 'mirror.adopt-attempt', { ocId, dshId, adopted })
+        if (adopted) state.dirty = true
+      }
+      if (Number.isInteger(mapping.mirrorOpenTurn)) {
+        const fresh = newMessagesAfterCursor(recent, mapping.lastMirroredMessageId)
+        if (fresh === null) {
+          traceImport(env, 'mirror.openturn.cursor-null', { ocId, dshId, cursor: mapping.lastMirroredMessageId, mirrorOpenTurn: mapping.mirrorOpenTurn })
+            traceImport(env, 'mirror.cursor-out-of-window', { ocId, dshId, cursor: mapping.lastMirroredMessageId })
+            await journaledEffect({
+              type: 'close-turn',
+              ocId,
+              dshId,
+              effect: async () => {
+                const outcome = await closeOpenTurn(ctx, dshId, { turn: mapping.mirrorOpenTurn, step: mapping.mirrorOpenStep, stepOpen: mapping.mirrorStepOpen === true, liveSessions, report: true })
+                if (reportedWrote(outcome) !== false) {
+                  delete mapping.mirrorOpenTurn
+                  delete mapping.mirrorOpenStep
+                  delete mapping.mirrorStepOpen
+                  delete mapping.mirrorOpenSeen
+                }
+                return outcome
+              },
+              wrote: (outcome) => {
+                const explicit = reportedWrote(outcome)
+                return explicit === undefined ? true : explicit
+              },
+              snapshots: () => [{ ocId, draft: mapping }],
+              map,
+            })
+          if (releaseLiveSession(dshId, liveSessions)) await republishNativeRow(ctx, dshId, logger)
+          state.dirty = true
+          if (await mirrorFullRange(mapping, dshId, ocId, liveSessions, map)) state.dirty = true
+          return
+        }
+        const seen = new Set(Array.isArray(mapping.mirrorOpenSeen) ? mapping.mirrorOpenSeen : [])
+        const backgroundJobs = new Set(Array.isArray(mapping.mirrorBackgroundJobs) ? mapping.mirrorBackgroundJobs : [])
+        let openStep = Number.isInteger(mapping.mirrorOpenStep) ? mapping.mirrorOpenStep : 1
+        let stepOpen = mapping.mirrorStepOpen === true
+        for (const message of fresh) {
+          if (!message || typeof message !== 'object') continue
+          if (message.type === 'assistant' && typeof message.id === 'string' && !seen.has(message.id)) {
+            const settled = Boolean(message.finish || (message.time && message.time.completed))
+            if (!settled) continue
+            for (const job of runningBackgroundJobsFromMessage(message)) {
+              backgroundJobs.add(job.id)
+              queueBackgroundChild(job, ocId)
+            }
+            mapping.mirrorBackgroundJobs = [...backgroundJobs]
+            state.dirty = true
+            let isFinal = false
+            await journaledEffect({
+              type: 'append-step',
+              ocId,
+              dshId,
+              effect: async () => {
+                const outcome = await appendStep(ctx, dshId, message, { turn: mapping.mirrorOpenTurn, step: openStep, stepOpen, provider: 'acp-opencode', liveSessions, pendingBackgroundIds: [...backgroundJobs], report: true })
+                const value = outcome && typeof outcome === 'object' && 'value' in outcome ? outcome.value : outcome
+                isFinal = Boolean(value)
+                seen.add(message.id)
+                mapping.mirrorOpenSeen = [...seen]
+                if (isFinal) {
+                  mapping.lastMirroredMessageId = message.id
+                  mapping.lastMirroredAt = message.time && Number.isFinite(message.time.created) ? message.time.created : Date.now()
+                  delete mapping.mirrorOpenTurn
+                  delete mapping.mirrorOpenStep
+                  delete mapping.mirrorStepOpen
+                  delete mapping.mirrorOpenSeen
+                } else {
+                  openStep += 1
+                  stepOpen = false
+                  mapping.mirrorOpenStep = openStep
+                  mapping.mirrorStepOpen = false
+                }
+                return outcome
+              },
+              wrote: (outcome) => {
+                const explicit = reportedWrote(outcome)
+                return explicit === undefined ? true : explicit
+              },
+              snapshots: () => [{ ocId, draft: mapping }],
+              map,
+            })
+            state.dirty = true
+            if (isFinal) {
+              logger.info?.(`[opencode-native] final mirrored step ${mapping.mirrorOpenStep ?? openStep} closed turn ${ocId} -> ${dshId}`)
+              if (releaseLiveSession(dshId, liveSessions)) await republishNativeRow(ctx, dshId, logger)
+              break
+            }
+            logger.info?.(`[opencode-native] live mirrored tool step -> turn ${mapping.mirrorOpenTurn} step ${openStep - 1} ${ocId} -> ${dshId}`)
+          } else if (message.type === 'idle') {
+            await journaledEffect({
+              type: 'close-turn',
+              ocId,
+              dshId,
+              effect: async () => {
+                const outcome = await closeOpenTurn(ctx, dshId, { turn: mapping.mirrorOpenTurn, step: openStep, stepOpen, liveSessions, pendingBackgroundIds: [...backgroundJobs], report: true })
+                if (reportedWrote(outcome) !== false) {
+                  mapping.lastMirroredMessageId = message.id
+                  mapping.lastMirroredAt = message.time && Number.isFinite(message.time.created) ? message.time.created : Date.now()
+                  delete mapping.mirrorOpenTurn
+                  delete mapping.mirrorOpenStep
+                  delete mapping.mirrorStepOpen
+                  delete mapping.mirrorOpenSeen
+                }
+                return outcome
+              },
+              wrote: (outcome) => {
+                const explicit = reportedWrote(outcome)
+                return explicit === undefined ? true : explicit
+              },
+              snapshots: () => [{ ocId, draft: mapping }],
+              map,
+            })
+            if (releaseLiveSession(dshId, liveSessions)) await republishNativeRow(ctx, dshId, logger)
+            state.dirty = true
+            logger.info?.(`[opencode-native] idle closed live mirrored turn ${ocId} -> ${dshId}`)
+            break
+          }
+        }
+        return
+      }
+      // A DSH-originated turn (user input on desktop/mobile) or a live
+      // history import may already have opened its native turn before
+      // acpActive/agentPhase reflects it. Never append a second turn or
+      // turn/start under an open native turn — both the completed-message
+      // append path and the streaming openTurn path must yield; later ticks
+      // retry after the native turn closes.
+      if (nativeSessionHasOpenTurn(dshId)) {
+        traceImport(env, 'mirror.yield-open-turn', { ocId, dshId })
+        return
+      }
+      let result = advanceCursor(recent, mapping.lastMirroredMessageId)
+      if (result.messages === null) {
+        // Cursor fell out of the recent window. Never jump to the newest
+        // message; use the full history to mirror everything after the old
+        // cursor (including assistant replies that are already settled).
+        if (await mirrorFullRange(mapping, dshId, ocId, liveSessions, map)) state.dirty = true
+        return
+      }
+      if (result.messages.length > 0) {
+        for (const message of result.messages) {
+          for (const job of runningBackgroundJobsFromMessage(message)) queueBackgroundChild(job, ocId)
+        }
+        const appendOutcome = await journaledEffect({
+          type: 'append',
+          ocId,
+          dshId,
+          effect: async () => {
+            const outcome = await append(ctx, dshId, result.messages, { provider: 'acp-opencode', report: true })
+            if (reportedWrote(outcome) !== false) {
+              mapping.lastMirroredMessageId = result.cursor
+              if (result.lastMirroredAt) mapping.lastMirroredAt = result.lastMirroredAt
+            }
+            return outcome
+          },
+          wrote: (outcome) => {
+            const explicit = reportedWrote(outcome)
+            if (explicit !== undefined) return explicit
+            return !(outcome === 0 || outcome === false || outcome === null)
+          },
+          snapshots: () => [{ ocId, draft: mapping }],
+          map,
+        })
+        if (reportedWrote(appendOutcome) === false) {
+          // A pure metadata batch (e.g. a lone `idle`) translates to zero
+          // native events: the journaled effect reports wrote:false and no
+          // receipt is created, so the in-effect cursor update above never
+          // runs. Consume the metadata boundary here so the cursor does not
+          // stall re-processing the same batch forever. This advance is safe
+          // even if persistence fails: the next round repeats a harmless
+          // no-op, never a duplicated native write.
+          mapping.lastMirroredMessageId = result.cursor
+          if (result.lastMirroredAt) mapping.lastMirroredAt = result.lastMirroredAt
+        }
+        state.dirty = true
+        logger.info?.(`[opencode-native] mirrored ${result.messages.length} external messages ${ocId} -> ${dshId}`)
+      } else {
+        const fresh = newMessagesAfterCursor(recent, mapping.lastMirroredMessageId)
+        const starter = Array.isArray(fresh)
+          ? fresh.find((message) => message && (message.type === 'user' || (message.type === 'synthetic' && backgroundCompletionHint(message))))
+          : null
+        // This branch only runs while advanceCursor has no settled boundary
+        // (an external turn is still in flight). Open the live native turn
+        // now with the user message; settled assistant steps are backfilled
+        // into that single open turn via appendStep on following ticks, so
+        // the turn streams in real time instead of batching at idle. Even a
+        // turn whose first assistant settled before this tick saw it is
+        // replayed as steps inside the open turn — never duplicated, never
+        // split into extra completed rows.
+        // A cold Session opened with mode:'write' auto-closes any existing
+        // open turn as interrupted. Only stream an open native turn while
+        // DSH has this Session live; a cold external turn is written once
+        // as a completed turn after OpenCode reaches a settled boundary.
+        const liveForOpenTurn = Boolean(ctx?.sessions?.get?.(dshId))
+        if (starter && liveForOpenTurn) {
+          const syntheticWake = starter.type === 'synthetic'
+          if (syntheticWake) {
+            const completedId = backgroundJobIdOf(starter)
+            if (completedId && Array.isArray(mapping.mirrorBackgroundJobs)) {
+              const remaining = mapping.mirrorBackgroundJobs.filter((id) => id !== completedId)
+              if (remaining.length > 0) mapping.mirrorBackgroundJobs = remaining
+              else delete mapping.mirrorBackgroundJobs
+            }
+          }
+          let turn = null
+          await journaledEffect({
+            type: 'open-turn',
+            ocId,
+            dshId,
+            effect: async () => {
+              const outcome = await openTurn(ctx, dshId, starter, { provider: 'acp-opencode', liveSessions, report: true })
+              const value = outcome && typeof outcome === 'object' && 'value' in outcome ? outcome.value : outcome
+              if (Number.isInteger(value)) {
+                turn = value
+                mapping.mirrorOpenTurn = value
+                mapping.mirrorOpenStep = 1
+                mapping.mirrorStepOpen = !syntheticWake
+                mapping.mirrorOpenSeen = []
+              }
+              return outcome
+            },
+            wrote: (outcome) => {
+              const explicit = reportedWrote(outcome)
+              if (explicit !== undefined) return explicit
+              const value = outcome && typeof outcome === 'object' && 'value' in outcome ? outcome.value : outcome
+              return Number.isInteger(value)
+            },
+            snapshots: () => [{ ocId, draft: mapping }],
+            map,
+          })
+          if (Number.isInteger(turn)) {
+            state.dirty = true
+            logger.info?.(`[opencode-native] opened live mirrored ${syntheticWake ? 'background continuation' : 'turn'} ${turn} ${ocId} -> ${dshId}`)
+          }
+        } else if (starter && !liveForOpenTurn) {
+          traceImport(env, 'mirror.cold.wait-turn-complete', { ocId, dshId })
+        }
+      }
+    } catch (error) {
+      if (disposed) return 'stop'
+      if (isJournalBlocking(error) || isAtomicWriteError(error)) throw error
+      const detail = error instanceof Error ? `${error.message}\n${error.stack || ''}` : String(error)
+      logger.warn?.(`[opencode-native] mirror ${ocId} failed: ${error instanceof Error ? error.message : String(error)}`)
+      try {
+        const dir = dataDir(env)
+        mkdirSync(dir, { recursive: true })
+        appendFileSync(join(dir, 'mirror-errors.log'), `[${new Date().toISOString()}] ${ocId} ${dshId}\n${detail}\n\n`)
+      } catch { /* diagnostics must not break the loop */ }
+    }
+  }
+
   async function tick() {
     if (running || disposed) return
     running = true
@@ -1043,331 +1507,12 @@ export function createMirrorWorker({
           }
         }
       }
+      const syncState = { map, dirty: false }
       for (const [ocId, mapping] of map) {
         if (disposed) break
-        if (!mapping || mapping.status !== 'active' || mapping.mirrorHidden) continue
-        if (mapping.kind === 'subagent' && pollRound % Math.max(1, childPollEveryTicks) !== 0) {
-          const parent = map.get(mapping.parentOpenCodeSessionId)
-          const runningBackground = Array.isArray(parent?.mirrorBackgroundJobs) && parent.mirrorBackgroundJobs.includes(ocId)
-          if (!runningBackground) continue
-        }
-        traceImport(env, 'mirror.mapping.enter', { ocId, dshId: mapping.dshSessionId, status: mapping.status, mirrorHidden: Boolean(mapping.mirrorHidden), mirrorOpenTurn: mapping.mirrorOpenTurn ?? null, skipDsh: skipDshTurn.has(mapping.dshSessionId) })
-        const liveAtEntry = Boolean(ctx?.sessions?.get?.(mapping.dshSessionId))
-        if (Number.isInteger(mapping.mirrorOpenTurn) && !liveAtEntry) {
-          // Opening a cold Session through sessionData.open(mode:'write')
-          // persists synthetic interrupted closers for an existing open turn.
-          // Never write into a cold open mirror turn; wait for DSH to attach.
-          traceImport(env, 'mirror.open-turn.wait-live', { ocId, dshId: mapping.dshSessionId, mirrorOpenTurn: mapping.mirrorOpenTurn })
-          continue
-        }
-        if (await recoverStaleOpenTurn(mapping)) {
-          dirty = true
-          logger.warn?.(`[opencode-native] dropped stale open mirror turn for ${ocId}`)
-        }
-        traceImport(env, 'mirror.mapping.recovered', { ocId, dshId: mapping.dshSessionId, recovered: mapping.mirrorOpenTurn === undefined })
-        const dshId = mapping.dshSessionId
-        try {
-          // DSH-originated ACP turn: DSH already wrote its own transcript.
-          // Advance past the OpenCode messages it produced, never mirror them.
-          if (skipDshTurn.has(dshId)) {
-            const expectedCursorId = skipDshTurn.get(dshId)
-            traceImport(env, 'mirror.skip-dsh', { ocId, dshId, expectedCursorId: expectedCursorId ?? null, mirrorOpenTurn: mapping.mirrorOpenTurn ?? null })
-            const recent = await client.getRecentMessages(ocId, { limit: 20 })
-            for (const message of recent || []) {
-              for (const job of runningBackgroundJobsFromMessage(message)) queueBackgroundChild(job, ocId)
-            }
-            // Prefer the exact idle observed by the original-server transport.
-            // newer messages may already be OpenCode's background-task wake-up
-            // and must remain eligible for normal external mirroring.
-            const cursorId = expectedCursorId || (recent && recent[0] && recent[0].id) || null
-            if (cursorId && cursorId !== mapping.lastMirroredMessageId) {
-              const found = Array.isArray(recent) ? recent.find((message) => message && message.id === cursorId) : null
-              mapping.lastMirroredMessageId = cursorId
-              mapping.lastMirroredAt = found && found.time && Number.isFinite(found.time.created) ? found.time.created : Date.now()
-              dirty = true
-            }
-            skipDshTurn.delete(dshId)
-            continue
-          }
-          const agents = typeof ctx?.get === 'function' ? ctx.get('agents') : ctx?.agents
-          const dshAgent = agents?.get?.(dshId) ?? null
-          const phase = dshAgent?.phase?.kind
-          const live = Boolean(ctx?.sessions?.get?.(dshId))
-          const mirrorAllowed = () => canMirrorExternally({
-            agentPhase: agents?.get?.(dshId)?.phase?.kind,
-            dshSessionLive: Boolean(ctx?.sessions?.get?.(dshId)),
-            activeAcpTurn: acpActive.has(dshId),
-          })
-          traceImport(env, 'mirror.allowance', {
-            ocId, dshId,
-            agentPhase: dshAgent?.phase?.kind ?? null,
-            activeAcp: acpActive.has(dshId),
-            dshLive: Boolean(ctx?.sessions?.get?.(dshId)),
-            nativeOpen: nativeSessionHasOpenTurn(dshId),
-            mirrorOpenTurn: mapping.mirrorOpenTurn ?? null,
-            cursor: mapping.lastMirroredMessageId,
-          })
-          if (!mirrorAllowed()) continue
-          traceImport(env, 'mirror.openturn.enter', { ocId, dshId, mirrorOpenTurn: mapping.mirrorOpenTurn, nativeOpen: nativeSessionHasOpenTurn(dshId), agentPhase: dshAgent?.phase?.kind, activeAcp: acpActive.has(dshId), dshLive: Boolean(ctx?.sessions?.get?.(dshId)) })
-          const recent = await client.getRecentMessages(ocId, { limit: 200 })
-          if (disposed) break
-          // The fetch above is an await point. Re-check immediately before any
-          // write: a phone/desktop message may have started a DSH Agent turn
-          // while the HTTP request was in flight. Writing then would collide
-          // on the same native turn number.
-          if (!mirrorAllowed()) continue
-          if (!Number.isInteger(mapping.mirrorOpenTurn) && (dshAgent === null || dshAgent?.phase?.kind === 'idle')) {
-            const adopted = await adoptOpenExternalTurn(mapping, dshId, recent)
-            traceImport(env, 'mirror.adopt-attempt', { ocId, dshId, adopted })
-            if (adopted) dirty = true
-          }
-          if (Number.isInteger(mapping.mirrorOpenTurn)) {
-            const fresh = newMessagesAfterCursor(recent, mapping.lastMirroredMessageId)
-            if (fresh === null) {
-              traceImport(env, 'mirror.openturn.cursor-null', { ocId, dshId, cursor: mapping.lastMirroredMessageId, mirrorOpenTurn: mapping.mirrorOpenTurn })
-                traceImport(env, 'mirror.cursor-out-of-window', { ocId, dshId, cursor: mapping.lastMirroredMessageId })
-                await journaledEffect({
-                  type: 'close-turn',
-                  ocId,
-                  dshId,
-                  effect: async () => {
-                    const outcome = await closeOpenTurn(ctx, dshId, { turn: mapping.mirrorOpenTurn, step: mapping.mirrorOpenStep, stepOpen: mapping.mirrorStepOpen === true, liveSessions, report: true })
-                    if (reportedWrote(outcome) !== false) {
-                      delete mapping.mirrorOpenTurn
-                      delete mapping.mirrorOpenStep
-                      delete mapping.mirrorStepOpen
-                      delete mapping.mirrorOpenSeen
-                    }
-                    return outcome
-                  },
-                  wrote: (outcome) => {
-                    const explicit = reportedWrote(outcome)
-                    return explicit === undefined ? true : explicit
-                  },
-                  snapshots: () => [{ ocId, draft: mapping }],
-                  map,
-                })
-              if (releaseLiveSession(dshId, liveSessions)) await republishNativeRow(ctx, dshId, logger)
-              dirty = true
-              if (await mirrorFullRange(mapping, dshId, ocId, liveSessions, map)) dirty = true
-              continue
-            }
-            const seen = new Set(Array.isArray(mapping.mirrorOpenSeen) ? mapping.mirrorOpenSeen : [])
-            const backgroundJobs = new Set(Array.isArray(mapping.mirrorBackgroundJobs) ? mapping.mirrorBackgroundJobs : [])
-            let openStep = Number.isInteger(mapping.mirrorOpenStep) ? mapping.mirrorOpenStep : 1
-            let stepOpen = mapping.mirrorStepOpen === true
-            for (const message of fresh) {
-              if (!message || typeof message !== 'object') continue
-              if (message.type === 'assistant' && typeof message.id === 'string' && !seen.has(message.id)) {
-                const settled = Boolean(message.finish || (message.time && message.time.completed))
-                if (!settled) continue
-                for (const job of runningBackgroundJobsFromMessage(message)) {
-                  backgroundJobs.add(job.id)
-                  queueBackgroundChild(job, ocId)
-                }
-                mapping.mirrorBackgroundJobs = [...backgroundJobs]
-                dirty = true
-                let isFinal = false
-                await journaledEffect({
-                  type: 'append-step',
-                  ocId,
-                  dshId,
-                  effect: async () => {
-                    const outcome = await appendStep(ctx, dshId, message, { turn: mapping.mirrorOpenTurn, step: openStep, stepOpen, provider: 'acp-opencode', liveSessions, pendingBackgroundIds: [...backgroundJobs], report: true })
-                    const value = outcome && typeof outcome === 'object' && 'value' in outcome ? outcome.value : outcome
-                    isFinal = Boolean(value)
-                    seen.add(message.id)
-                    mapping.mirrorOpenSeen = [...seen]
-                    if (isFinal) {
-                      mapping.lastMirroredMessageId = message.id
-                      mapping.lastMirroredAt = message.time && Number.isFinite(message.time.created) ? message.time.created : Date.now()
-                      delete mapping.mirrorOpenTurn
-                      delete mapping.mirrorOpenStep
-                      delete mapping.mirrorStepOpen
-                      delete mapping.mirrorOpenSeen
-                    } else {
-                      openStep += 1
-                      stepOpen = false
-                      mapping.mirrorOpenStep = openStep
-                      mapping.mirrorStepOpen = false
-                    }
-                    return outcome
-                  },
-                  wrote: (outcome) => {
-                    const explicit = reportedWrote(outcome)
-                    return explicit === undefined ? true : explicit
-                  },
-                  snapshots: () => [{ ocId, draft: mapping }],
-                  map,
-                })
-                dirty = true
-                if (isFinal) {
-                  logger.info?.(`[opencode-native] final mirrored step ${mapping.mirrorOpenStep ?? openStep} closed turn ${ocId} -> ${dshId}`)
-                  if (releaseLiveSession(dshId, liveSessions)) await republishNativeRow(ctx, dshId, logger)
-                  break
-                }
-                logger.info?.(`[opencode-native] live mirrored tool step -> turn ${mapping.mirrorOpenTurn} step ${openStep - 1} ${ocId} -> ${dshId}`)
-              } else if (message.type === 'idle') {
-                await journaledEffect({
-                  type: 'close-turn',
-                  ocId,
-                  dshId,
-                  effect: async () => {
-                    const outcome = await closeOpenTurn(ctx, dshId, { turn: mapping.mirrorOpenTurn, step: openStep, stepOpen, liveSessions, pendingBackgroundIds: [...backgroundJobs], report: true })
-                    if (reportedWrote(outcome) !== false) {
-                      mapping.lastMirroredMessageId = message.id
-                      mapping.lastMirroredAt = message.time && Number.isFinite(message.time.created) ? message.time.created : Date.now()
-                      delete mapping.mirrorOpenTurn
-                      delete mapping.mirrorOpenStep
-                      delete mapping.mirrorStepOpen
-                      delete mapping.mirrorOpenSeen
-                    }
-                    return outcome
-                  },
-                  wrote: (outcome) => {
-                    const explicit = reportedWrote(outcome)
-                    return explicit === undefined ? true : explicit
-                  },
-                  snapshots: () => [{ ocId, draft: mapping }],
-                  map,
-                })
-                if (releaseLiveSession(dshId, liveSessions)) await republishNativeRow(ctx, dshId, logger)
-                dirty = true
-                logger.info?.(`[opencode-native] idle closed live mirrored turn ${ocId} -> ${dshId}`)
-                break
-              }
-            }
-            continue
-          }
-          // A DSH-originated turn (user input on desktop/mobile) or a live
-          // history import may already have opened its native turn before
-          // acpActive/agentPhase reflects it. Never append a second turn or
-          // turn/start under an open native turn — both the completed-message
-          // append path and the streaming openTurn path must yield; later ticks
-          // retry after the native turn closes.
-          if (nativeSessionHasOpenTurn(dshId)) {
-            traceImport(env, 'mirror.yield-open-turn', { ocId, dshId })
-            continue
-          }
-          let result = advanceCursor(recent, mapping.lastMirroredMessageId)
-          if (result.messages === null) {
-            // Cursor fell out of the recent window. Never jump to the newest
-            // message; use the full history to mirror everything after the old
-            // cursor (including assistant replies that are already settled).
-            if (await mirrorFullRange(mapping, dshId, ocId, liveSessions, map)) dirty = true
-            continue
-          }
-          if (result.messages.length > 0) {
-            for (const message of result.messages) {
-              for (const job of runningBackgroundJobsFromMessage(message)) queueBackgroundChild(job, ocId)
-            }
-            const appendOutcome = await journaledEffect({
-              type: 'append',
-              ocId,
-              dshId,
-              effect: async () => {
-                const outcome = await append(ctx, dshId, result.messages, { provider: 'acp-opencode', report: true })
-                if (reportedWrote(outcome) !== false) {
-                  mapping.lastMirroredMessageId = result.cursor
-                  if (result.lastMirroredAt) mapping.lastMirroredAt = result.lastMirroredAt
-                }
-                return outcome
-              },
-              wrote: (outcome) => {
-                const explicit = reportedWrote(outcome)
-                if (explicit !== undefined) return explicit
-                return !(outcome === 0 || outcome === false || outcome === null)
-              },
-              snapshots: () => [{ ocId, draft: mapping }],
-              map,
-            })
-            if (reportedWrote(appendOutcome) === false) {
-              // A pure metadata batch (e.g. a lone `idle`) translates to zero
-              // native events: the journaled effect reports wrote:false and no
-              // receipt is created, so the in-effect cursor update above never
-              // runs. Consume the metadata boundary here so the cursor does not
-              // stall re-processing the same batch forever. This advance is safe
-              // even if persistence fails: the next round repeats a harmless
-              // no-op, never a duplicated native write.
-              mapping.lastMirroredMessageId = result.cursor
-              if (result.lastMirroredAt) mapping.lastMirroredAt = result.lastMirroredAt
-            }
-            dirty = true
-            logger.info?.(`[opencode-native] mirrored ${result.messages.length} external messages ${ocId} -> ${dshId}`)
-          } else {
-            const fresh = newMessagesAfterCursor(recent, mapping.lastMirroredMessageId)
-            const starter = Array.isArray(fresh)
-              ? fresh.find((message) => message && (message.type === 'user' || (message.type === 'synthetic' && backgroundCompletionHint(message))))
-              : null
-            // This branch only runs while advanceCursor has no settled boundary
-            // (an external turn is still in flight). Open the live native turn
-            // now with the user message; settled assistant steps are backfilled
-            // into that single open turn via appendStep on following ticks, so
-            // the turn streams in real time instead of batching at idle. Even a
-            // turn whose first assistant settled before this tick saw it is
-            // replayed as steps inside the open turn — never duplicated, never
-            // split into extra completed rows.
-            // A cold Session opened with mode:'write' auto-closes any existing
-            // open turn as interrupted. Only stream an open native turn while
-            // DSH has this Session live; a cold external turn is written once
-            // as a completed turn after OpenCode reaches a settled boundary.
-            const liveForOpenTurn = Boolean(ctx?.sessions?.get?.(dshId))
-            if (starter && liveForOpenTurn) {
-              const syntheticWake = starter.type === 'synthetic'
-              if (syntheticWake) {
-                const completedId = backgroundJobIdOf(starter)
-                if (completedId && Array.isArray(mapping.mirrorBackgroundJobs)) {
-                  const remaining = mapping.mirrorBackgroundJobs.filter((id) => id !== completedId)
-                  if (remaining.length > 0) mapping.mirrorBackgroundJobs = remaining
-                  else delete mapping.mirrorBackgroundJobs
-                }
-              }
-              let turn = null
-              await journaledEffect({
-                type: 'open-turn',
-                ocId,
-                dshId,
-                effect: async () => {
-                  const outcome = await openTurn(ctx, dshId, starter, { provider: 'acp-opencode', liveSessions, report: true })
-                  const value = outcome && typeof outcome === 'object' && 'value' in outcome ? outcome.value : outcome
-                  if (Number.isInteger(value)) {
-                    turn = value
-                    mapping.mirrorOpenTurn = value
-                    mapping.mirrorOpenStep = 1
-                    mapping.mirrorStepOpen = !syntheticWake
-                    mapping.mirrorOpenSeen = []
-                  }
-                  return outcome
-                },
-                wrote: (outcome) => {
-                  const explicit = reportedWrote(outcome)
-                  if (explicit !== undefined) return explicit
-                  const value = outcome && typeof outcome === 'object' && 'value' in outcome ? outcome.value : outcome
-                  return Number.isInteger(value)
-                },
-                snapshots: () => [{ ocId, draft: mapping }],
-                map,
-              })
-              if (Number.isInteger(turn)) {
-                dirty = true
-                logger.info?.(`[opencode-native] opened live mirrored ${syntheticWake ? 'background continuation' : 'turn'} ${turn} ${ocId} -> ${dshId}`)
-              }
-            } else if (starter && !liveForOpenTurn) {
-              traceImport(env, 'mirror.cold.wait-turn-complete', { ocId, dshId })
-            }
-          }
-        } catch (error) {
-          if (disposed) break
-          if (isJournalBlocking(error) || isAtomicWriteError(error)) throw error
-          const detail = error instanceof Error ? `${error.message}\n${error.stack || ''}` : String(error)
-          logger.warn?.(`[opencode-native] mirror ${ocId} failed: ${error instanceof Error ? error.message : String(error)}`)
-          try {
-            const dir = dataDir(env)
-            mkdirSync(dir, { recursive: true })
-            appendFileSync(join(dir, 'mirror-errors.log'), `[${new Date().toISOString()}] ${ocId} ${dshId}\n${detail}\n\n`)
-          } catch { /* diagnostics must not break the loop */ }
-        }
+        if (await syncSession(ocId, mapping, syncState) === 'stop') break
       }
+      if (syncState.dirty) dirty = true
       if (!disposed) {
         const catalogued = await flushPendingSubagentCatalogs(map)
         if (catalogued > 0) dirty = true
@@ -1485,18 +1630,7 @@ export function createMirrorWorker({
     },
     start() {
       if (timer !== null || disposed) return
-      const launchTick = () => {
-        const pending = Promise.resolve().then(() => tick())
-        tickPromise = pending
-        void pending.catch((error) => {
-          lastPersistenceError = error
-          logger.warn?.(`[opencode-native] background mirror tick failed: ${error instanceof Error ? error.message : String(error)}`)
-        }).finally(() => {
-          if (tickPromise === pending) tickPromise = null
-        })
-        return pending
-      }
-      timer = setInterval(launchTick, intervalMs)
+      timer = setInterval(() => { void requestTick() }, intervalMs)
       timer.unref?.()
       const loop = runEventLoop()
       eventLoopPromise = loop
@@ -1506,12 +1640,13 @@ export function createMirrorWorker({
       }).finally(() => {
         if (eventLoopPromise === loop) eventLoopPromise = null
       })
-      launchTick()
+      void requestTick()
     },
     stop() {
       disposed = true
       if (timer !== null) clearInterval(timer)
       timer = null
+      if (eventSyncTimer !== null) { clearTimeout(eventSyncTimer); eventSyncTimer = null }
       unsubscribe()
       try { eventAbort?.abort() } catch { /* ignore */ }
       try { eventWake?.() } catch { /* ignore */ }

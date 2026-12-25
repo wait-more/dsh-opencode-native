@@ -30,7 +30,7 @@ export function parseSseBlock(block) {
  * Connect to `/api/event` and yield parsed events. The stream is volatile by
  * OpenCode contract, so callers reconcile after open/reconnect as well.
  */
-export async function* streamOpenCodeEvents({ types = ['session.created', 'session.deleted'], signal, fetchImpl = globalThis.fetch, readService = readOpenCodeService, onReady = null } = {}) {
+export async function* streamOpenCodeEvents({ types = ['session.created', 'session.deleted'], signal, fetchImpl = globalThis.fetch, readService = readOpenCodeService, onReady = null, onActivity = null } = {}) {
   const service = await readService()
   const base = service.url.replace(/\/+$/, '')
   const auth = 'Basic ' + Buffer.from('opencode:' + service.password).toString('base64')
@@ -47,6 +47,8 @@ export async function* streamOpenCodeEvents({ types = ['session.created', 'sessi
     for (;;) {
       const { done, value } = await reader.read()
       if (done) break
+      // Any bytes (including `: heartbeat` comments) prove the connection lives.
+      try { onActivity?.() } catch { /* observer */ }
       buffer += decoder.decode(value, { stream: true })
       for (;;) {
         const separator = /\r?\n\r?\n/.exec(buffer)

@@ -6,12 +6,16 @@
  * process owner. The plugin therefore renders its own session-scoped activity.
  */
 
-export function createScopedShellObserver({ ctx, client, env = process.env, logger = console, pollIntervalMs = 1000 } = {}) {
+export function createScopedShellObserver({ ctx, client, env = process.env, logger = console, pollIntervalMs = 5000 } = {}) {
   let timer = null
   let ticking = false
   let disposed = false
   const shells = new Map()
   const tasks = new Set()
+  // sessionID -> { dshSessionId, cwd, title } for active, mirrorable sessions.
+  // Rebuilt each reconcile tick so shell lifecycle events can be resolved to a
+  // DSH session synchronously (no async map load inside the event handler).
+  const sessionIndex = new Map()
   function report(operation) {
     const task = Promise.resolve().then(operation)
     tasks.add(task)
@@ -30,6 +34,16 @@ export function createScopedShellObserver({ ctx, client, env = process.env, logg
     ticking = true
     try {
       const map = await loadMap()
+      sessionIndex.clear()
+      for (const [ocId, mapping] of map) {
+        if (mapping && mapping.status === 'active' && !mapping.mirrorHidden && mapping.kind !== 'subagent' && mapping.dshSessionId) {
+          sessionIndex.set(ocId, {
+            dshSessionId: mapping.dshSessionId,
+            cwd: typeof mapping.cwd === 'string' ? mapping.cwd : '',
+            title: typeof mapping.title === 'string' ? mapping.title : '',
+          })
+        }
+      }
       const directories = new Set()
       for (const mapping of map.values()) {
         if (mapping && mapping.status === 'active' && !mapping.mirrorHidden && mapping.kind !== 'subagent' && typeof mapping.cwd === 'string' && mapping.cwd.length > 0) directories.add(mapping.cwd)
@@ -81,6 +95,53 @@ export function createScopedShellObserver({ ctx, client, env = process.env, logg
     }
   }
 
+  /**
+   * Apply a shell lifecycle event (shell.created / shell.exited / shell.deleted)
+   * immediately. Driven by the mirror worker's OpenCode event stream via
+   * index.js. The periodic tick remains the reconcile safety net for missed
+   * events and for shells whose session is not (yet) in the index.
+   */
+  function handleShellEvent(event) {
+    if (disposed || !event || typeof event.type !== 'string') return
+    const data = event.payload && typeof event.payload.data === 'object' && event.payload.data !== null ? event.payload.data : null
+    if (!data) return
+    if (event.type === 'shell.created') {
+      const info = data.info && typeof data.info === 'object' ? data.info : null
+      if (!info) return
+      const shellId = typeof info.id === 'string' && info.id ? info.id : (typeof info.shellID === 'string' ? info.shellID : '')
+      const sessionID = info.metadata && typeof info.metadata.sessionID === 'string' ? info.metadata.sessionID : ''
+      if (!shellId || !sessionID) return
+      const mapped = sessionIndex.get(sessionID)
+      if (!mapped) return
+      shells.set(shellId, {
+        id: shellId,
+        dshSessionId: mapped.dshSessionId,
+        openCodeSessionId: sessionID,
+        directory: (typeof info.cwd === 'string' && info.cwd) || mapped.cwd || '',
+        command: (typeof info.command === 'string' && info.command) || (typeof info.title === 'string' && info.title) || shellId,
+        status: typeof info.status === 'string' && info.status ? info.status : 'running',
+        exit: Number.isFinite(Number(info.exit)) ? Number(info.exit) : null,
+        pid: Number.isInteger(info.pid) ? info.pid : null,
+        startedAt: Number.isFinite(Number(info.created)) ? Number(info.created) : Date.now(),
+      })
+      return
+    }
+    if (event.type === 'shell.exited') {
+      const shellId = typeof data.id === 'string' ? data.id : ''
+      if (!shellId) return
+      const entry = shells.get(shellId)
+      if (!entry) return
+      if (typeof data.status === 'string' && data.status) entry.status = data.status
+      if (Number.isFinite(Number(data.exit))) entry.exit = Number(data.exit)
+      else if (data.status === 'exited' && entry.exit === null) entry.exit = 0
+      return
+    }
+    if (event.type === 'shell.deleted') {
+      const shellId = typeof data.id === 'string' ? data.id : ''
+      if (shellId) shells.delete(shellId)
+    }
+  }
+
   function list() {
     return [...shells.values()].map((entry) => ({ ...entry }))
   }
@@ -111,5 +172,5 @@ export function createScopedShellObserver({ ctx, client, env = process.env, logg
     await drain()
   }
 
-  return { start, stop, drain, tick, list, cancel, get count() { return shells.size } }
+  return { start, stop, drain, tick, list, cancel, handleShellEvent, get count() { return shells.size } }
 }

@@ -283,8 +283,13 @@ export function apply(ctx) {
     mirrorWorker = createMirrorWorker({
       ctx,
       client,
-      intervalMs: 1500,
+      intervalMs: 30000,
       childImportConcurrency: subagentConcurrency,
+      // Shell lifecycle events ride the mirror worker's single OpenCode event
+      // stream; forward them to the scoped shell observer for instant status.
+      onShellEvent: (event) => { try { scopedShellJobs?.handleShellEvent?.(event) } catch { /* observer */ } },
+      // Session created/deleted trigger an immediate session-list republish.
+      onSessionLifecycle: () => { void publishSessionList() },
     });
     importQueue = createImportQueue({
       initial: [...discovered.restore, ...discovered.pending],
@@ -437,18 +442,22 @@ export function apply(ctx) {
     serviceRetryTimer.unref?.()
   }
 
+  const publishSessionList = async () => {
+    if (unloading || sessionListPublishing) return
+    sessionListPublishing = true
+    try { await republishActiveSessions(ctx, { env: process.env, logger: ctx.logger ?? console }) }
+    catch { /* best effort: next tick or next lifecycle event retries */ }
+    finally { sessionListPublishing = false }
+  }
+
   const startSessionListRepublisher = () => {
     if (sessionListTimer !== null || unloading) return
-    const publish = async () => {
-      if (unloading || sessionListPublishing) return
-      sessionListPublishing = true
-      try { await republishActiveSessions(ctx, { env: process.env, logger: ctx.logger ?? console }) }
-      catch { /* best effort: next tick retries */ }
-      finally { sessionListPublishing = false }
-    }
-    sessionListTimer = setInterval(() => { void publish() }, 5000)
+    // Low-frequency reconcile fallback for DSH-side changes. OpenCode session
+    // lifecycle events (created/deleted) call publishSessionList() directly
+    // through the mirror worker's onSessionLifecycle hook.
+    sessionListTimer = setInterval(() => { void publishSessionList() }, 30000)
     sessionListTimer.unref?.()
-    const first = setTimeout(() => { void publish() }, 500)
+    const first = setTimeout(() => { void publishSessionList() }, 500)
     first.unref?.()
   }
 
