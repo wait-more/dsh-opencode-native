@@ -57,6 +57,10 @@ export function normalizeMapping(value) {
   const mirrorOpenSeen = Array.isArray(value.mirrorOpenSeen) ? value.mirrorOpenSeen.filter((id) => typeof id === 'string').slice(-500) : []
   const mirrorBackgroundJobs = Array.isArray(value.mirrorBackgroundJobs) ? value.mirrorBackgroundJobs.filter((id) => typeof id === 'string' && id.length > 0).slice(-50) : []
   const mirrorHidden = value.mirrorHidden === true
+  // DSH model value ('providerID/id') both sides last agreed on. Drives the
+  // OpenCode<->DSH model projection sync in the mirror worker; absent on
+  // legacy mappings, which seed from the projection's current selection.
+  const mirrorModel = typeof value.mirrorModel === 'string' ? value.mirrorModel.slice(0, 300) : ''
   const importFailures = Number.isInteger(value.importFailures) && value.importFailures > 0 ? Math.min(value.importFailures, 1_000_000) : 0
   const retryAt = value.nextImportAt
   const nextImportAt = (typeof retryAt === 'number' || typeof retryAt === 'string') && retryAt !== '' && Number.isFinite(Number(retryAt)) && Number(retryAt) >= 0 ? Number(retryAt) : 0
@@ -85,6 +89,7 @@ export function normalizeMapping(value) {
     ...(mirrorOpenSeen.length > 0 ? { mirrorOpenSeen } : {}),
     ...(mirrorBackgroundJobs.length > 0 ? { mirrorBackgroundJobs } : {}),
     ...(mirrorHidden ? { mirrorHidden: true } : {}),
+    ...(mirrorModel ? { mirrorModel } : {}),
     ...(importFailures > 0 ? { importFailures } : {}),
     ...(nextImportAt > 0 ? { nextImportAt } : {}),
     ...(retryPriority > 0 ? { importPriority: retryPriority } : {}),

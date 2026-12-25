@@ -10,7 +10,7 @@ import { subscribeAcpTurns } from '../mirror-events.js'
 import { backgroundCompletionHint, backgroundJobIdOf, runningBackgroundJobsFromMessage } from './background.js'
 import { streamOpenCodeEvents } from './events.js'
 import { confirmOpenCodeDeleted, deleteNativeSession } from './deletion.js'
-import { bootstrapOpenCodeNative } from './bootstrap.js'
+import { bootstrapOpenCodeNative, OPEN_CODE_PROVIDER } from './bootstrap.js'
 import { isClaimedNewSession } from './new-session.js'
 import { appendSubagentCatalogEntries, importOpenCodeSubagent } from './subagents.js'
 import { withSessionMapLock } from './map-lock.js'
@@ -284,6 +284,49 @@ const SESSION_SYNC_EVENT_TYPES = new Set([
 /** Shell lifecycle events; dispatched to the shell observer, not the message mirror. */
 const SHELL_EVENT_TYPES = new Set(['shell.created', 'shell.exited', 'shell.deleted'])
 
+/** How long a mirror's own model/selection write suppresses the DSH->OC push-back.
+ * A live-session append fires session/event synchronously, so the intent marker
+ * is recorded BEFORE the append and the listener recognises its own write. */
+const MIRROR_MODEL_WRITE_TTL_MS = 15_000
+
+/** An OpenCode model reference ({ providerID, id }) as its DSH projection value. */
+export function openCodeModelToDshValue(model) {
+  if (!model || typeof model !== 'object') return ''
+  const id = typeof model.id === 'string' ? model.id.trim() : ''
+  if (!id) return ''
+  const providerID = typeof model.providerID === 'string' && model.providerID.trim().length > 0 ? model.providerID.trim() : 'opencode'
+  return `${providerID}/${id}`
+}
+
+/** Inverse of openCodeModelToDshValue, restricted to the acp-opencode route.
+ * Splits on the FIRST slash: 'openrouter/openrouter/free' -> providerID
+ * 'openrouter', id 'openrouter/free' (OpenCode's own double-prefix quirk). */
+export function dshSelectionToOpenCodeModel(selection) {
+  if (!selection || typeof selection !== 'object') return null
+  if (selection.provider !== OPEN_CODE_PROVIDER) return null
+  const model = typeof selection.model === 'string' ? selection.model : ''
+  const slash = model.indexOf('/')
+  if (slash <= 0 || slash === model.length - 1) return null
+  return { providerID: model.slice(0, slash), id: model.slice(slash + 1) }
+}
+
+/** Latest authoritative OpenCode model in a batch of mirrored messages:
+ * an explicit model-switched record, else the model of the last settled
+ * assistant reply. An unsettled (streaming) assistant is not a verdict yet. */
+export function latestOpenCodeModelFromMessages(messages) {
+  let model = null
+  for (const message of messages || []) {
+    if (!message || typeof message !== 'object') continue
+    if (message.type === 'model-switched') {
+      if (message.model && typeof message.model === 'object') model = message.model
+    } else if (message.type === 'assistant' && message.model && typeof message.model === 'object'
+        && (typeof message.finish === 'string' || (message.time && Number.isFinite(message.time.completed)))) {
+      model = message.model
+    }
+  }
+  return model
+}
+
 export function createMirrorWorker({
   ctx, client, env = process.env, logger = ctx?.logger ?? console, intervalMs = 30000, mapFile, mapOptions = {}, journalOptions = {}, journal = true,
   append = appendExternalMessages,
@@ -334,6 +377,20 @@ export function createMirrorWorker({
   const pendingEventSync = new Set()
   let eventSyncTimer = null
   let eventSyncRunning = false
+  // Model projection sync (OpenCode -> DSH): sessions whose model changed
+  // (session.model.selected) and await a projection append. Debounced per
+  // burst; shares the map lock with the reconcile tick and event sync.
+  const pendingModelSyncs = new Map()
+  let modelSyncTimer = null
+  let modelSyncRunning = false
+  // DSH -> OpenCode: model/selection appends observed on live sessions await a
+  // push to OpenCode. recentMirrorWrites suppresses the echo of selections the
+  // mirror itself wrote moments ago (a live-session append fires session/event
+  // synchronously, before mapping.mirrorModel is updated).
+  const pendingModelPushes = new Map()
+  const recentMirrorWrites = new Map()
+  let modelPushRunning = false
+  let nativeSessionOff = null
   const unsubscribe = subscribeAcpTurns((event) => {
     const id = typeof event?.dshSessionId === 'string' ? event.dshSessionId : ''
     if (!id) return
@@ -583,6 +640,162 @@ export function createMirrorWorker({
     }
   }
 
+  function scheduleModelSync() {
+    if (disposed || modelSyncTimer !== null) return
+    modelSyncTimer = setTimeout(() => {
+      modelSyncTimer = null
+      void runModelSync()
+    }, eventSyncDebounceMs)
+    modelSyncTimer.unref?.()
+  }
+
+  /**
+   * Project an OpenCode model switch into the DSH session's model/selection
+   * event so the DSH selector follows the OpenCode side in real time.
+   * `mapping.mirrorModel` records the value both sides last agreed on; a
+   * legacy mapping without the field seeds from the projection's current
+   * selection instead of appending blindly. The append goes through
+   * withWritableNativeSession (live handle, or an offline cold write that
+   * never enters the store) and deliberately bypasses the journal: a model
+   * append is idempotent in the projection fold and must never be able to
+   * block message mirroring.
+   */
+  async function syncModelProjection(ocId, mapping, state, ocModel, source) {
+    const dshValue = openCodeModelToDshValue(ocModel)
+    if (!dshValue || !mapping || mapping.status !== 'active' || mapping.mirrorHidden) return false
+    const dshId = mapping.dshSessionId
+    if (!dshId) return false
+    if (mapping.mirrorModel === dshValue) return false
+    // Record the write intent BEFORE appending: a live-session append fires
+    // session/event synchronously, and the push-back listener must not treat
+    // the mirror's own write as a fresh DSH selection.
+    recentMirrorWrites.set(dshId, { model: dshValue, at: Date.now() })
+    let appended = false
+    try {
+      await withWritableNativeSession(ctx, dshId, async (session) => {
+        if (mapping.mirrorModel === undefined) {
+          // Legacy mapping: seed from the projection's current selection so a
+          // first convergence never appends a redundant model/selection.
+          const events = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : []
+          let latest = null
+          for (const event of events) if (event && event.type === 'model/selection' && event.data) latest = event.data
+          if (latest && latest.provider === OPEN_CODE_PROVIDER && latest.model === dshValue) return
+        }
+        session.append('model/selection', { provider: OPEN_CODE_PROVIDER, model: dshValue })
+        await flushNativeWrite(ctx, session)
+        appended = true
+      }, liveSessions)
+    } catch (error) {
+      recentMirrorWrites.delete(dshId)
+      logger.warn?.(`[opencode-native] model projection sync failed for ${ocId}: ${error instanceof Error ? error.message : String(error)}`)
+      traceImport(env, 'mirror.model-sync-failed', { ocId, dshId, model: dshValue, error: error instanceof Error ? error.message : String(error) })
+      return false
+    }
+    mapping.mirrorModel = dshValue
+    if (state) state.dirty = true
+    traceImport(env, appended ? 'mirror.model-synced' : 'mirror.model-seeded', { ocId, dshId, model: dshValue, source })
+    if (appended) logger.info?.(`[opencode-native] synced model selection ${ocId} -> ${dshValue}`)
+    return appended
+  }
+
+  async function runModelSync() {
+    if (modelSyncRunning || disposed || pendingModelSyncs.size === 0) return
+    modelSyncRunning = true
+    try {
+      await withSessionMapLock(async () => {
+        const map = await loadSessionMap(mapFile, env)
+        const state = { map, dirty: false }
+        for (const [ocId, model] of [...pendingModelSyncs]) {
+          if (disposed) break
+          pendingModelSyncs.delete(ocId)
+          const mapping = map.get(ocId)
+          if (!mapping) continue
+          await syncModelProjection(ocId, mapping, state, model, 'event')
+        }
+        if (state.dirty && !disposed) await saveSessionMap(map, mapFile, env, mapOptions)
+      })
+    } catch (error) {
+      // Best-effort: a sync this path misses is recovered by the message-flow
+      // backstop in syncSession and by bootstrap normalization at startup, so
+      // it never escalates to journal-blocking errors.
+      if (!isJournalBlocking(error) && !isAtomicWriteError(error)) {
+        logger.warn?.(`[opencode-native] model sync failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    } finally {
+      modelSyncRunning = false
+      if (pendingModelSyncs.size > 0 && !disposed) scheduleModelSync()
+    }
+  }
+
+  /**
+   * Observe DSH-side model selections on live sessions and push them to
+   * OpenCode, so the OpenCode side follows the DSH selector in real time.
+   * The mirror's own projection writes are suppressed via recentMirrorWrites.
+   * A failed push only logs: the prompt-time resolveOpenCodeModel path still
+   * carries the DSH selection to OpenCode, so this accelerates agreement, it
+   * is never the single point where it happens.
+   */
+  function onNativeSessionEvent(session, event) {
+    if (disposed || !session || !event || event.type !== 'model/selection') return
+    const dshId = typeof session.id === 'string' ? session.id : ''
+    if (!dshId) return
+    const data = event.data
+    if (!data || typeof data !== 'object' || typeof data.provider !== 'string' || typeof data.model !== 'string') return
+    const echo = recentMirrorWrites.get(dshId)
+    if (echo && echo.model === data.model && Date.now() - echo.at < MIRROR_MODEL_WRITE_TTL_MS) return
+    pendingModelPushes.set(dshId, { provider: data.provider, model: data.model, at: Date.now() })
+    void processPendingModelPushes()
+  }
+
+  async function processPendingModelPushes() {
+    if (modelPushRunning || disposed || pendingModelPushes.size === 0) return
+    modelPushRunning = true
+    try {
+      await withSessionMapLock(async () => {
+        const map = await loadSessionMap(mapFile, env)
+        let dirty = false
+        const now = Date.now()
+        for (const [dshId, pending] of [...pendingModelPushes]) {
+          if (disposed) break
+          pendingModelPushes.delete(dshId)
+          const latest = pendingModelPushes.get(dshId)
+          if (latest && latest.at > pending.at) {
+            // A newer selection arrived mid-flight; the next round pushes it.
+            pendingModelPushes.set(dshId, latest)
+            continue
+          }
+          for (const [id, echo] of recentMirrorWrites) {
+            if (now - echo.at >= MIRROR_MODEL_WRITE_TTL_MS) recentMirrorWrites.delete(id)
+          }
+          let mapping = null
+          for (const candidate of map.values()) {
+            if (candidate && candidate.dshSessionId === dshId) { mapping = candidate; break }
+          }
+          if (!mapping || mapping.status !== 'active' || mapping.mirrorHidden) continue
+          if (mapping.mirrorModel === pending.model) continue
+          const ocModel = dshSelectionToOpenCodeModel(pending)
+          if (!ocModel || typeof client.setSessionModel !== 'function') continue
+          try {
+            await client.setSessionModel(mapping.openCodeSessionId, ocModel)
+            mapping.mirrorModel = pending.model
+            dirty = true
+            traceImport(env, 'mirror.model-pushed', { ocId: mapping.openCodeSessionId, dshId, model: pending.model })
+            logger.info?.(`[opencode-native] pushed DSH model selection ${pending.model} to OpenCode ${mapping.openCodeSessionId}`)
+          } catch (error) {
+            traceImport(env, 'mirror.model-push-failed', { ocId: mapping.openCodeSessionId, dshId, model: pending.model, error: error instanceof Error ? error.message : String(error) })
+            logger.warn?.(`[opencode-native] model push to OpenCode failed for ${mapping.openCodeSessionId}: ${error instanceof Error ? error.message : String(error)}`)
+          }
+        }
+        if (dirty && !disposed) await saveSessionMap(map, mapFile, env, mapOptions)
+      })
+    } catch (error) {
+      logger.warn?.(`[opencode-native] model push processing failed: ${error instanceof Error ? error.message : String(error)}`)
+    } finally {
+      modelPushRunning = false
+      if (pendingModelPushes.size > 0 && !disposed) void processPendingModelPushes()
+    }
+  }
+
   /** Wake the reconcile tick immediately (lifecycle events, connect, reconnect). */
   function requestTick() {
     if (disposed) return Promise.resolve()
@@ -622,6 +835,16 @@ export function createMirrorWorker({
       else childDiscoveryRequested = true
       requestTick()
       notifySessionLifecycle()
+    } else if (type === 'session.model.selected') {
+      // The event itself carries the new model; sync the projection directly
+      // instead of waiting for the model-switched message to cross a turn
+      // boundary (a lone model-switched record never creates one).
+      const data = event.payload && typeof event.payload.data === 'object' && event.payload.data !== null ? event.payload.data : event.payload
+      const model = data && typeof data.model === 'object' && data.model !== null ? data.model : null
+      if (model && typeof model.id === 'string' && model.id.length > 0) {
+        pendingModelSyncs.set(sessionID, model)
+        scheduleModelSync()
+      }
     } else if (SESSION_SYNC_EVENT_TYPES.has(type)) {
       pendingEventSync.add(sessionID)
       scheduleEventSync()
@@ -1312,6 +1535,12 @@ export function createMirrorWorker({
           if (await mirrorFullRange(mapping, dshId, ocId, liveSessions, map)) state.dirty = true
           return
         }
+        // Backstop for a missed session.model.selected event: the in-flight
+        // batch can carry a model-switched record or a settled assistant reply
+        // whose model differs from the projection; converge (a no-op when the
+        // two sides already agree).
+        const inFlightModel = latestOpenCodeModelFromMessages(fresh)
+        if (inFlightModel) await syncModelProjection(ocId, mapping, state, inFlightModel, 'messages')
         const seen = new Set(Array.isArray(mapping.mirrorOpenSeen) ? mapping.mirrorOpenSeen : [])
         const backgroundJobs = new Set(Array.isArray(mapping.mirrorBackgroundJobs) ? mapping.mirrorBackgroundJobs : [])
         let openStep = Number.isInteger(mapping.mirrorOpenStep) ? mapping.mirrorOpenStep : 1
@@ -1454,6 +1683,12 @@ export function createMirrorWorker({
         }
         state.dirty = true
         logger.info?.(`[opencode-native] mirrored ${result.messages.length} external messages ${ocId} -> ${dshId}`)
+        // Backstop for a missed session.model.selected event: the settled batch
+        // carries the authoritative OpenCode model; converge the projection
+        // (a no-op when the two sides already agree). Runs before the release
+        // so a warmed live handle is still available for the append.
+        const settledModel = latestOpenCodeModelFromMessages(result.messages)
+        if (settledModel) await syncModelProjection(ocId, mapping, state, settledModel, 'messages')
         // The turn reached a settled boundary and is mirrored as a completed
         // turn, so a warmed live handle is no longer needed for streaming.
         // Release it: otherwise a Session warmed for a turn whose open-turn was
@@ -1790,6 +2025,13 @@ export function createMirrorWorker({
       if (timer !== null || disposed) return
       timer = setInterval(() => { void requestTick() }, intervalMs)
       timer.unref?.()
+      if (nativeSessionOff === null && typeof ctx?.on === 'function') {
+        try {
+          nativeSessionOff = ctx.on('session/event', (session, event) => {
+            try { onNativeSessionEvent(session, event) } catch { /* observer cannot break the session append path */ }
+          })
+        } catch { /* event registry unavailable */ }
+      }
       const loop = runEventLoop()
       eventLoopPromise = loop
       void loop.catch((error) => {
@@ -1805,6 +2047,11 @@ export function createMirrorWorker({
       if (timer !== null) clearInterval(timer)
       timer = null
       if (eventSyncTimer !== null) { clearTimeout(eventSyncTimer); eventSyncTimer = null }
+      if (modelSyncTimer !== null) { clearTimeout(modelSyncTimer); modelSyncTimer = null }
+      if (nativeSessionOff !== null) {
+        try { nativeSessionOff() } catch { /* already removed */ }
+        nativeSessionOff = null
+      }
       unsubscribe()
       try { eventAbort?.abort() } catch { /* ignore */ }
       try { eventWake?.() } catch { /* ignore */ }

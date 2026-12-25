@@ -126,6 +126,23 @@ export function createOpenCodeClient(service, options = {}) {
     return true
   }
 
+  /**
+   * Switch the session's model on the OpenCode side (204 on success). Used by
+   * the mirror worker to push a DSH-side model selection back to OpenCode so
+   * both selectors agree without waiting for the next prompt.
+   */
+  async function setSessionModel(id, model, { signal } = {}) {
+    if (!model || typeof model.providerID !== 'string' || typeof model.id !== 'string') {
+      throw new Error('setSessionModel requires a model with { providerID, id }')
+    }
+    await requestJson('POST', `/api/session/${encodeURIComponent(id)}/model`, {
+      body: { model: { providerID: model.providerID, id: model.id } },
+      signal,
+      allowEmpty: true,
+    })
+    return true
+  }
+
   async function listForms({ directory = null, signal } = {}) {
     const query = typeof directory === 'string' && directory.length > 0
       ? `?location%5Bdirectory%5D=${encodeURIComponent(directory)}`
@@ -188,7 +205,7 @@ export function createOpenCodeClient(service, options = {}) {
   }
 
   return {
-    service: { ...service }, listSessions, listRootSessions, getSession, getRecentMessages, fetchAllMessages, createSession, deleteSession,
+    service: { ...service }, listSessions, listRootSessions, getSession, getRecentMessages, fetchAllMessages, createSession, deleteSession, setSessionModel,
     listForms, listSessionForms, replyForm, cancelForm,
     listShellJobs, listShells, getShell, getShellOutput, cancelShell,
   }

@@ -91,6 +91,9 @@ async function ensureOpenCodeTitleMarker(ctx, mapping, summary, logger) {
         await ctx.sessions.flush(session)
         logger.info?.(`[opencode-native] normalized DSH model selection for ${mapping.openCodeSessionId} to ${canonicalModel}; OpenCode keeps its own variant`)
       }
+      // Record the agreement so the mirror's model sync starts from the
+      // projection's current value instead of appending a redundant selection.
+      mapping.mirrorModel = canonicalModel
     }
     const snapshot = titles.get(session)
     const current = typeof snapshot === 'string' ? snapshot : (snapshot && typeof snapshot.title === 'string' ? snapshot.title : '')
