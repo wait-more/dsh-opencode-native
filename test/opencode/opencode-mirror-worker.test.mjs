@@ -776,3 +776,147 @@ test('a cold open turn keeps waiting while OpenCode still has a turn in flight',
     worker.stop()
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
+
+// --- warm-live-session: a cold Session carrying an in-flight external turn is
+// warmed into the store so the turn streams, then released when it settles. ---
+
+/** A warmable store mock: Sessions start cold (get → null) and only become live through the warm path. */
+function createWarmableMirrorCtx() {
+  const store = new Map()
+  const nativeEvents = []
+  const ctx = {
+    logger: { info() {}, warn() {} },
+    sessions: {
+      get: (id) => store.get(id)?.session ?? null,
+      prepare: (data) => ({
+        id: data.id,
+        header: data.header,
+        snapshotEvents: () => data.snapshotEvents(),
+        append: (type, payload) => { data.append([{ type, seq: nativeEvents.length, time: Date.now(), data: payload }]) },
+      }),
+      enter: (session) => {
+        if (store.has(session.id)) throw new Error('duplicate session id')
+        store.set(session.id, { session })
+        return () => { store.delete(session.id) }
+      },
+      announce: () => {},
+      flush: async () => true,
+    },
+    sessionData: {
+      async open(id) {
+        return {
+          id,
+          header: { id },
+          snapshotEvents: () => nativeEvents,
+          append: (batch) => { for (const event of batch) nativeEvents.push(event) },
+          async flush() {},
+          async close() {},
+        }
+      },
+    },
+  }
+  return { ctx, store, nativeEvents }
+}
+
+test('a cold session with an in-flight turn is warmed live, streams the open turn, and is released when it settles', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-warm-'))
+  const env = { ...process.env, DSH_HOME: dir }
+  try {
+    const oc = 'ses_warm'
+    const dshId = 'dsh-warm'
+    await saveSessionMap(new Map([[oc, { openCodeSessionId: oc, dshSessionId: dshId, agentId: 'opencode', cwd: 'C:\\w', status: 'active', lastMirroredMessageId: 'old' }]]), undefined, env)
+    const oldIdle = { id: 'old', type: 'idle', time: { created: 1 } }
+    const user = { id: 'u-warm', type: 'user', time: { created: 10 }, text: 'hello' }
+    const doneIdle = { id: 'idle-warm', type: 'idle', time: { created: 40 }, outcome: 'succeeded' }
+    const { ctx, store, nativeEvents } = createWarmableMirrorCtx()
+    let recent = [user, oldIdle]
+    const worker = createMirrorWorker({
+      ctx, env,
+      client: { async getRecentMessages() { return recent } },
+      warmSettleMs: 0,
+    })
+    // Tick 1: cold Session + in-flight turn → warm it and open the turn live.
+    await worker.tick()
+    assert.ok(store.has(dshId), 'the cold session was warmed into the live store')
+    assert.ok(ctx.sessions.get(dshId), 'the warmed session is live via get')
+    const types = nativeEvents.map((event) => event.type)
+    assert.ok(types.includes('turn/start'), 'the open turn was started on the live session')
+    assert.ok(types.includes('user/message'), 'the user message was mirrored into the open turn')
+    let saved = (await loadSessionMap(undefined, env)).get(oc)
+    assert.ok(Number.isInteger(saved.mirrorOpenTurn), 'mirrorOpenTurn is set while streaming')
+
+    // Tick 2: the turn settles to idle → close the turn and release (detach) the session.
+    recent = [doneIdle, user, oldIdle]
+    await worker.tick()
+    assert.ok(nativeEvents.some((event) => event.type === 'turn/end'), 'the open turn was closed at idle')
+    assert.ok(!store.has(dshId), 'the warmed session was released (detached) after the turn settled')
+    assert.equal(ctx.sessions.get(dshId), null, 'the session is cold again after release')
+    saved = (await loadSessionMap(undefined, env)).get(oc)
+    assert.equal(saved.mirrorOpenTurn, undefined, 'mirrorOpenTurn is dropped after close')
+    assert.equal(saved.lastMirroredMessageId, 'idle-warm', 'the cursor advanced past the idle boundary')
+    worker.stop()
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('a cold session whose warm attempt fails keeps waiting for the turn to complete', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-warm-fail-'))
+  const env = { ...process.env, DSH_HOME: dir }
+  try {
+    const oc = 'ses_warm_fail'
+    const dshId = 'dsh-warm-fail'
+    await saveSessionMap(new Map([[oc, { openCodeSessionId: oc, dshSessionId: dshId, agentId: 'opencode', cwd: 'C:\\w', status: 'active', lastMirroredMessageId: 'old' }]]), undefined, env)
+    const oldIdle = { id: 'old', type: 'idle', time: { created: 1 } }
+    const user = { id: 'u-wf', type: 'user', time: { created: 10 }, text: 'hello' }
+    let opened = 0
+    const ctx = {
+      logger: { info() {}, warn() {} },
+      sessions: {
+        get: () => null,
+        prepare: () => { throw new Error('surface replay failed') },
+        enter: () => { throw new Error('enter must not be reached') },
+        announce: () => {},
+        flush: async () => true,
+      },
+      sessionData: {
+        async open(id) {
+          return { id, header: { id }, snapshotEvents: () => [], append: () => {}, async flush() {}, async close() {} }
+        },
+      },
+    }
+    const worker = createMirrorWorker({
+      ctx, env,
+      client: { async getRecentMessages() { return [user, oldIdle] } },
+      openTurn: async () => { opened += 1; return 10 },
+      warmSettleMs: 0,
+    })
+    await worker.tick()
+    assert.equal(opened, 0, 'no open turn was started because warming failed')
+    const saved = (await loadSessionMap(undefined, env)).get(oc)
+    assert.equal(saved.mirrorOpenTurn, undefined, 'no open-turn marker was created on warm failure')
+    worker.stop()
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('a DSH-originated turn starting releases the bridge-warmed handle', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-warm-acp-'))
+  const env = { ...process.env, DSH_HOME: dir }
+  try {
+    const oc = 'ses_warm_acp'
+    const dshId = 'dsh-warm-acp'
+    await saveSessionMap(new Map([[oc, { openCodeSessionId: oc, dshSessionId: dshId, agentId: 'opencode', cwd: 'C:\\w', status: 'active', lastMirroredMessageId: 'old' }]]), undefined, env)
+    const oldIdle = { id: 'old', type: 'idle', time: { created: 1 } }
+    const user = { id: 'u-acp', type: 'user', time: { created: 10 }, text: 'hello' }
+    const { ctx, store } = createWarmableMirrorCtx()
+    const worker = createMirrorWorker({
+      ctx, env,
+      client: { async getRecentMessages() { return [user, oldIdle] } },
+      warmSettleMs: 0,
+    })
+    await worker.tick()
+    assert.ok(store.has(dshId), 'the session was warmed into the live store')
+    // A DSH-originated turn takes the Session over; the bridge must not hold it occupied.
+    notifyAcpTurnStarted({ dshSessionId: dshId })
+    assert.ok(!store.has(dshId), 'the warmed handle was released when the DSH turn started')
+    worker.stop()
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})

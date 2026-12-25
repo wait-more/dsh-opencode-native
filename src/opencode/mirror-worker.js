@@ -94,6 +94,45 @@ function releaseLiveSession(dshSessionId, keep) {
   return true
 }
 
+/**
+ * Warm a cold mirror Session into the live store so an in-flight external turn
+ * can stream. Mirrors the bootstrap restore takeover: open(write) →
+ * prepare(restore) → flush → enter → announce, then a brief settle so the
+ * persistence listener attaches before events flow. The detach disposer is
+ * parked in `liveSessions` for releaseLiveSession to hand back when the turn
+ * settles — the Session must stay live across syncs while the native turn is
+ * open, because a cold write-open would auto-close it. Returns true when the
+ * Session is live afterwards (freshly warmed or already live); false on any
+ * failure so the caller keeps the wait-turn-complete fallback.
+ */
+async function warmLiveSessionForMirror(ctx, dshSessionId, liveSessions, logger, warmSettleMs = 250) {
+  if (!ctx?.sessionData || typeof ctx.sessionData.open !== 'function') return false
+  const sessions = ctx?.sessions
+  if (!sessions || typeof sessions.prepare !== 'function' || typeof sessions.enter !== 'function' || typeof sessions.announce !== 'function') return false
+  if (sessions.get?.(dshSessionId)) return true
+  let data = null
+  let detach = null
+  try {
+    data = await ctx.sessionData.open(dshSessionId, { mode: 'write' })
+    const session = sessions.prepare(data, { mode: 'restore' })
+    if (typeof data.flush === 'function') await data.flush()
+    detach = sessions.enter(session)
+    sessions.announce(session)
+    if (warmSettleMs > 0) await sleep(warmSettleMs)
+    liveSessions.set(dshSessionId, { session, detach })
+    return true
+  } catch (error) {
+    if (detach) {
+      try { detach() } catch { /* store already released it */ }
+    } else if (data && typeof data.close === 'function') {
+      try { await data.close() } catch { /* release the write handle */ }
+    }
+    if (sessions.get?.(dshSessionId)) return true
+    logger?.warn?.(`[opencode-native] warm live session ${dshSessionId} failed: ${error instanceof Error ? error.message : String(error)}`)
+    return false
+  }
+}
+
 /** detach() makes the DSH controller forget a cold row; restore the same native session in its list. */
 async function republishNativeRow(ctx, dshSessionId, logger) {
   try {
@@ -265,6 +304,7 @@ export function createMirrorWorker({
   pendingImportRetryMs = 2000,
   eventSyncDebounceMs = 200,
   heartbeatTimeoutMs = 45000,
+  warmSettleMs = 250,
   onShellEvent = null,
   onSessionLifecycle = null,
 }) {
@@ -297,7 +337,13 @@ export function createMirrorWorker({
   const unsubscribe = subscribeAcpTurns((event) => {
     const id = typeof event?.dshSessionId === 'string' ? event.dshSessionId : ''
     if (!id) return
-    if (event.phase === 'started') { acpActive.add(id); skipDshTurn.delete(id) }
+    if (event.phase === 'started') {
+      acpActive.add(id); skipDshTurn.delete(id)
+      // A DSH-originated turn is taking this Session over: release any
+      // bridge-warmed handle so the store is not held occupied. The ACP turn
+      // runs on the original service and does not need the live Session.
+      if (releaseLiveSession(id, liveSessions)) void republishNativeRow(ctx, id, logger)
+    }
     else if (event.phase === 'settled') {
       acpActive.delete(id)
       skipDshTurn.set(id, typeof event.openCodeCursorId === 'string' && event.openCodeCursorId ? event.openCodeCursorId : null)
@@ -1408,6 +1454,13 @@ export function createMirrorWorker({
         }
         state.dirty = true
         logger.info?.(`[opencode-native] mirrored ${result.messages.length} external messages ${ocId} -> ${dshId}`)
+        // The turn reached a settled boundary and is mirrored as a completed
+        // turn, so a warmed live handle is no longer needed for streaming.
+        // Release it: otherwise a Session warmed for a turn whose open-turn was
+        // deferred (e.g. journal busy during a rebuild) would stay live in the
+        // store forever once the turn settled through this completed-turn path.
+        // appendExternalMessages has already flushed, so detach loses nothing.
+        if (releaseLiveSession(dshId, liveSessions)) await republishNativeRow(ctx, dshId, logger)
       } else {
         const fresh = newMessagesAfterCursor(recent, mapping.lastMirroredMessageId)
         const starter = Array.isArray(fresh)
@@ -1421,11 +1474,16 @@ export function createMirrorWorker({
         // turn whose first assistant settled before this tick saw it is
         // replayed as steps inside the open turn — never duplicated, never
         // split into extra completed rows.
-        // A cold Session opened with mode:'write' auto-closes any existing
-        // open turn as interrupted. Only stream an open native turn while
-        // DSH has this Session live; a cold external turn is written once
-        // as a completed turn after OpenCode reaches a settled boundary.
-        const liveForOpenTurn = Boolean(ctx?.sessions?.get?.(dshId))
+        // A cold Session opened with mode:'write' auto-closes any existing open
+        // turn as interrupted, so streaming an open native turn requires the
+        // Session to be live. Warm a cold Session carrying an in-flight turn
+        // into the live store; if warming fails, fall back to writing the turn
+        // once as a completed turn after OpenCode reaches a settled boundary.
+        let liveForOpenTurn = Boolean(ctx?.sessions?.get?.(dshId))
+        if (starter && !liveForOpenTurn) {
+          liveForOpenTurn = await warmLiveSessionForMirror(ctx, dshId, liveSessions, logger, warmSettleMs)
+          if (liveForOpenTurn) traceImport(env, 'mirror.cold.warmed', { ocId, dshId })
+        }
         if (starter && liveForOpenTurn) {
           const syntheticWake = starter.type === 'synthetic'
           if (syntheticWake) {
@@ -1466,8 +1524,13 @@ export function createMirrorWorker({
             state.dirty = true
             logger.info?.(`[opencode-native] opened live mirrored ${syntheticWake ? 'background continuation' : 'turn'} ${turn} ${ocId} -> ${dshId}`)
           }
-        } else if (starter && !liveForOpenTurn) {
+        } else if (starter) {
           traceImport(env, 'mirror.cold.wait-turn-complete', { ocId, dshId })
+        } else if (liveForOpenTurn && releaseLiveSession(dshId, liveSessions)) {
+          // No in-flight turn to open and no open turn to stream, but a warmed
+          // handle is parked: return the Session to cold instead of leaking it
+          // live in the store (which would keep the controller occupied).
+          await republishNativeRow(ctx, dshId, logger)
         }
       }
     } catch (error) {
