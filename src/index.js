@@ -26,7 +26,7 @@
  */
 
 import { createAcpManager } from './acp/manager.js';
-import { bootstrapOpenCodeNative, ensureOpenCodeAgent, republishActiveSessions } from './opencode/bootstrap.js';
+import { bootstrapOpenCodeNative, ensureOpenCodeAgent, republishActiveSessions, OPEN_CODE_PROVIDER } from './opencode/bootstrap.js';
 import { readOpenCodeService, createOpenCodeClient } from './opencode/source.js';
 import { createMirrorWorker } from './opencode/mirror-worker.js';
 import { loadSessionMap, saveSessionMap } from './opencode/session-map.js';
@@ -290,6 +290,15 @@ export function apply(ctx) {
       onShellEvent: (event) => { try { scopedShellJobs?.handleShellEvent?.(event) } catch { /* observer */ } },
       // Session created/deleted trigger an immediate session-list republish.
       onSessionLifecycle: () => { void publishSessionList() },
+      // The OpenCode model catalog changed: re-probe the ACP agent so DSH's
+      // picker cache, persisted discovery and llm/models-updated all follow.
+      onCatalogChanged: () => {
+        void manager.refreshModels(OPEN_CODE_PROVIDER).then((result) => {
+          if (result && result.ok === false) {
+            (ctx.logger ?? console).warn?.(`[opencode-native] catalog-change model refresh failed: ${result.error}`);
+          }
+        });
+      },
     });
     importQueue = createImportQueue({
       initial: [...discovered.restore, ...discovered.pending],

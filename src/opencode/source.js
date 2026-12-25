@@ -143,6 +143,12 @@ export function createOpenCodeClient(service, options = {}) {
     return true
   }
 
+  /** The full OpenCode model catalog — the upstream source of the DSH picker. */
+  async function getModels({ signal } = {}) {
+    const body = await getJson('/api/model', signal)
+    return Array.isArray(body?.data) ? body.data : []
+  }
+
   async function listForms({ directory = null, signal } = {}) {
     const query = typeof directory === 'string' && directory.length > 0
       ? `?location%5Bdirectory%5D=${encodeURIComponent(directory)}`
@@ -205,7 +211,7 @@ export function createOpenCodeClient(service, options = {}) {
   }
 
   return {
-    service: { ...service }, listSessions, listRootSessions, getSession, getRecentMessages, fetchAllMessages, createSession, deleteSession, setSessionModel,
+    service: { ...service }, listSessions, listRootSessions, getSession, getRecentMessages, fetchAllMessages, createSession, deleteSession, setSessionModel, getModels,
     listForms, listSessionForms, replyForm, cancelForm,
     listShellJobs, listShells, getShell, getShellOutput, cancelShell,
   }

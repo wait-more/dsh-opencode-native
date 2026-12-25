@@ -327,6 +327,33 @@ export function latestOpenCodeModelFromMessages(messages) {
   return model
 }
 
+/** OpenCode event-bus topics that hint at a model-catalog mutation. The hint
+ * only nudges a fingerprint check; the check decides whether a refresh is due.
+ * These are not session-scoped, so dispatchEvent handles them before the
+ * sessionID gate. */
+const CATALOG_HINT_EVENT_TYPES = new Set(['config.updated', 'model.updated', 'provider.updated'])
+
+/** Stable fingerprint of the OpenCode model catalog: sorted per-model identity
+ * and availability fields. Volatile metadata (cost, limits, settings, headers)
+ * is excluded — a change there is not a catalog change for the picker. */
+export function catalogFingerprint(models) {
+  if (!Array.isArray(models)) return ''
+  const entries = []
+  for (const model of models) {
+    if (!model || typeof model !== 'object') continue
+    const providerID = typeof model.providerID === 'string' ? model.providerID : ''
+    const id = typeof model.id === 'string' ? model.id : ''
+    if (!id) continue
+    const name = typeof model.name === 'string' ? model.name : ''
+    const type = typeof model.type === 'string' ? model.type : ''
+    const enabled = model.enabled === true ? '1' : '0'
+    const status = typeof model.status === 'string' ? model.status : ''
+    entries.push(`${providerID}/${id}\u0000${name}\u0000${type}\u0000${enabled}\u0000${status}`)
+  }
+  entries.sort()
+  return entries.join('\u0001')
+}
+
 export function createMirrorWorker({
   ctx, client, env = process.env, logger = ctx?.logger ?? console, intervalMs = 30000, mapFile, mapOptions = {}, journalOptions = {}, journal = true,
   append = appendExternalMessages,
@@ -348,6 +375,8 @@ export function createMirrorWorker({
   eventSyncDebounceMs = 200,
   heartbeatTimeoutMs = 45000,
   warmSettleMs = 250,
+  catalogCheckIntervalMs = 60000,
+  onCatalogChanged = null,
   onShellEvent = null,
   onSessionLifecycle = null,
 }) {
@@ -391,6 +420,15 @@ export function createMirrorWorker({
   const recentMirrorWrites = new Map()
   let modelPushRunning = false
   let nativeSessionOff = null
+  // Model-catalog watcher: OpenCode's /api/model is the upstream source of the
+  // DSH picker. A fingerprint comparison detects catalog mutations; a change
+  // triggers onCatalogChanged, which the plugin wires to a manager re-probe
+  // (fresh agent process -> fresh catalog -> noteModels -> cache + persistence
+  // + llm/models-updated).
+  let catalogTimer = null
+  let catalogRunning = false
+  let catalogCheckFailed = false
+  let lastCatalogFingerprint = null
   const unsubscribe = subscribeAcpTurns((event) => {
     const id = typeof event?.dshSessionId === 'string' ? event.dshSessionId : ''
     if (!id) return
@@ -796,6 +834,57 @@ export function createMirrorWorker({
     }
   }
 
+  /**
+   * Compare OpenCode's current model catalog against the last seen one. The
+   * first successful check establishes the baseline (the startup model refresh
+   * owns the initial cache); a later mutation invokes onCatalogChanged. An
+   * empty catalog is never a change (OpenCode serves nothing while it boots),
+   * and a failed check stays quiet after the first warning so an OpenCode
+   * outage cannot spam the log.
+   */
+  async function checkCatalog() {
+    if (disposed || catalogRunning || typeof client.getModels !== 'function') return
+    catalogRunning = true
+    try {
+      const models = await client.getModels()
+      if (disposed) return
+      catalogCheckFailed = false
+      const fingerprint = catalogFingerprint(models)
+      if (!fingerprint) return
+      if (lastCatalogFingerprint === null) {
+        lastCatalogFingerprint = fingerprint
+        traceImport(env, 'catalog.baseline', { models: models.length })
+        return
+      }
+      if (fingerprint === lastCatalogFingerprint) return
+      lastCatalogFingerprint = fingerprint
+      traceImport(env, 'catalog.changed', { models: models.length })
+      logger.info?.('[opencode-native] OpenCode model catalog changed; refreshing the DSH model cache')
+      if (typeof onCatalogChanged === 'function') {
+        try { onCatalogChanged(fingerprint) } catch (error) {
+          logger.warn?.(`[opencode-native] catalog change observer failed: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+    } catch (error) {
+      if (!catalogCheckFailed) {
+        catalogCheckFailed = true
+        logger.warn?.(`[opencode-native] catalog check failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    } finally {
+      catalogRunning = false
+    }
+  }
+
+  function startCatalogWatch() {
+    if (disposed || catalogTimer !== null || !(catalogCheckIntervalMs > 0)) return
+    catalogTimer = setInterval(() => { void checkCatalog() }, catalogCheckIntervalMs)
+    catalogTimer.unref?.()
+  }
+
+  function stopCatalogWatch() {
+    if (catalogTimer !== null) { clearInterval(catalogTimer); catalogTimer = null }
+  }
+
   /** Wake the reconcile tick immediately (lifecycle events, connect, reconnect). */
   function requestTick() {
     if (disposed) return Promise.resolve()
@@ -822,6 +911,11 @@ export function createMirrorWorker({
       if (typeof onShellEvent === 'function') {
         try { onShellEvent(event) } catch { /* observer cannot break the event loop */ }
       }
+      return
+    }
+    if (CATALOG_HINT_EVENT_TYPES.has(type)) {
+      // Not session-scoped: nudge the catalog fingerprint check immediately.
+      void checkCatalog()
       return
     }
     const sessionID = typeof event.sessionID === 'string' ? event.sessionID : ''
@@ -872,7 +966,7 @@ export function createMirrorWorker({
           signal: ac.signal,
           env,
           onActivity: () => { lastFrameAt = Date.now() },
-          onReady: () => { reconcileRequested = true; requestTick() },
+          onReady: () => { reconcileRequested = true; requestTick(); void checkCatalog() },
         })) {
           lastFrameAt = Date.now()
           dispatchEvent(event)
@@ -2025,6 +2119,7 @@ export function createMirrorWorker({
       if (timer !== null || disposed) return
       timer = setInterval(() => { void requestTick() }, intervalMs)
       timer.unref?.()
+      startCatalogWatch()
       if (nativeSessionOff === null && typeof ctx?.on === 'function') {
         try {
           nativeSessionOff = ctx.on('session/event', (session, event) => {
@@ -2048,6 +2143,7 @@ export function createMirrorWorker({
       timer = null
       if (eventSyncTimer !== null) { clearTimeout(eventSyncTimer); eventSyncTimer = null }
       if (modelSyncTimer !== null) { clearTimeout(modelSyncTimer); modelSyncTimer = null }
+      stopCatalogWatch()
       if (nativeSessionOff !== null) {
         try { nativeSessionOff() } catch { /* already removed */ }
         nativeSessionOff = null
