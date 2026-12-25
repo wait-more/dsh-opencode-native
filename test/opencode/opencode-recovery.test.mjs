@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { spawn } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { appendExternalMessages, createMirrorWorker } from '../../src/opencode/mirror-worker.js'
@@ -286,6 +287,148 @@ test('journal ack validates a fresh mapped receipt', async () => {
     )
     await journal.ack([tx.id], new Map([['oc', receipt.snapshots[0].draft]]))
     assert.deepEqual(journal.pendingReceiptIds(), [])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+// --- dead-process intent self-healing (journal recovery) ---
+
+test('pruneDeadIntents removes only intents whose owner process is gone', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-prune-'))
+  const env = { ...process.env, DSH_HOME: dir }
+  try {
+    await mkdir(join(dir, 'opencode-native'), { recursive: true })
+    const journalFile = join(dir, 'opencode-native', 'mirror-journal.json')
+    await writeFile(journalFile, JSON.stringify({
+      version: 1,
+      nextSeq: 4,
+      intents: {
+        '1-dead': { id: '1-dead', seq: 1, type: 'import-root', ocId: 'oc-dead', dshId: 'dsh-dead', detail: null, pid: 424242 },
+        '2-live': { id: '2-live', seq: 2, type: 'append', ocId: 'oc-live', dshId: 'dsh-live', detail: null, pid: 424243 },
+        '3-legacy': { id: '3-legacy', seq: 3, type: 'append', ocId: 'oc-legacy', dshId: 'dsh-legacy', detail: null },
+      },
+      receipts: {},
+    }, null, 2))
+    const journal = await new MirrorJournal({ env }).load()
+    // Only PID 424243 is alive; the current PID is neither foreign PID.
+    const pruned = await journal.pruneDeadIntents({ isAlive: (pid) => pid === 424243, currentPid: 1 })
+    assert.deepEqual(pruned.map((intent) => intent.id), ['1-dead'])
+    assert.deepEqual(Object.keys(journal.state.intents), ['2-live', '3-legacy'])
+    const onDisk = JSON.parse(await readFile(journalFile, 'utf8'))
+    assert.deepEqual(Object.keys(onDisk.intents), ['2-live', '3-legacy'])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('pruneDeadIntents never touches the current process or a legacy intent', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-prune-mine-'))
+  const env = { ...process.env, DSH_HOME: dir }
+  try {
+    await mkdir(join(dir, 'opencode-native'), { recursive: true })
+    await writeFile(join(dir, 'opencode-native', 'mirror-journal.json'), JSON.stringify({
+      version: 1,
+      nextSeq: 3,
+      intents: {
+        '1-mine': { id: '1-mine', seq: 1, type: 'append', ocId: 'oc-mine', dshId: 'dsh-mine', detail: null, pid: process.pid },
+        '2-legacy': { id: '2-legacy', seq: 2, type: 'append', ocId: 'oc-legacy', dshId: 'dsh-legacy', detail: null },
+      },
+      receipts: {},
+    }, null, 2))
+    const journal = await new MirrorJournal({ env }).load()
+    // Even with isAlive reporting everything dead, this process's own intent
+    // (pid === currentPid) and the PID-less legacy intent must survive.
+    const pruned = await journal.pruneDeadIntents({ isAlive: () => false, currentPid: process.pid })
+    assert.deepEqual(pruned, [])
+    assert.deepEqual(Object.keys(journal.state.intents), ['1-mine', '2-legacy'])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+async function reapDeadPid() {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' })
+    child.on('error', reject)
+    child.on('exit', () => resolve(child.pid))
+  })
+}
+
+async function seedDeadImportJournal(dir, env, oc, dshId, deadPid, status) {
+  await saveSessionMap(new Map([[oc, {
+    openCodeSessionId: oc,
+    dshSessionId: dshId,
+    status,
+    ...(status === 'active' ? { lastMirroredMessageId: 'm1' } : {}),
+  }]]), undefined, env)
+  await mkdir(join(dir, 'opencode-native'), { recursive: true })
+  await writeFile(join(dir, 'opencode-native', 'mirror-journal.json'), JSON.stringify({
+    version: 1,
+    nextSeq: 2,
+    intents: {
+      '1-dead': { id: '1-dead', seq: 1, type: 'import-root', ocId: oc, dshId, detail: null, pid: deadPid },
+    },
+    receipts: {},
+  }, null, 2))
+}
+
+test('a dead import-root intent is pruned on recovery, residue removed, active mapping dropped', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-dead-import-'))
+  const env = { ...process.env, DSH_HOME: dir }
+  try {
+    const deadPid = await reapDeadPid()
+    const oc = 'ses_dead_import'
+    const dshId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+    await seedDeadImportJournal(dir, env, oc, dshId, deadPid, 'active')
+    const journal = await new MirrorJournal({ env }).load()
+    let deletedDshId = null
+    const worker = createMirrorWorker({
+      ctx: { logger: { info() {}, warn() {}, error() {} }, sessions: { get: () => null } },
+      env,
+      journal,
+      client: { async getRecentMessages() { return [] } },
+      deleteNative: async (context, mapping) => { deletedDshId = mapping && mapping.dshSessionId; return { deleted: true, filesRemoved: 1, warnings: [] } },
+    })
+    await worker.tick()
+    // The dead intent was pruned, so the journal no longer fences.
+    assert.equal(worker.journalStatus().blocked, false)
+    assert.deepEqual(Object.keys(journal.state.intents), [])
+    // The partial residue session was removed...
+    assert.equal(deletedDshId, dshId)
+    // ...and the stale 'active' mapping dropped so discovery re-imports it.
+    assert.equal((await loadSessionMap(undefined, env)).has(oc), false)
+    worker.stop()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('a dead import-root intent keeps a hydrating mapping for retry while removing residue', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-dead-import-hydrating-'))
+  const env = { ...process.env, DSH_HOME: dir }
+  try {
+    const deadPid = await reapDeadPid()
+    const oc = 'ses_dead_import_hydrating'
+    const dshId = 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff'
+    await seedDeadImportJournal(dir, env, oc, dshId, deadPid, 'hydrating')
+    const journal = await new MirrorJournal({ env }).load()
+    let deletedDshId = null
+    const worker = createMirrorWorker({
+      ctx: { logger: { info() {}, warn() {}, error() {} }, sessions: { get: () => null } },
+      env,
+      journal,
+      client: { async getRecentMessages() { return [] } },
+      deleteNative: async (context, mapping) => { deletedDshId = mapping && mapping.dshSessionId; return { deleted: true, filesRemoved: 1, warnings: [] } },
+    })
+    await worker.tick()
+    assert.equal(worker.journalStatus().blocked, false)
+    assert.equal(deletedDshId, dshId)
+    // The hydrating mapping is retry-eligible, so it is kept for the next
+    // import attempt rather than dropped.
+    const kept = (await loadSessionMap(undefined, env)).get(oc)
+    assert.equal(kept.status, 'hydrating')
+    worker.stop()
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

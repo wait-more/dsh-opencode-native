@@ -98,6 +98,21 @@ export function receiptConfirmed(receipt, map) {
   return receipt.snapshots.every((snapshot) => snapshotMatches(map, snapshot, receipt.seq))
 }
 
+/**
+ * Liveness probe for a PID recorded on a journal intent. `process.kill(pid, 0)`
+ * sends no signal: it succeeds when the process exists and throws otherwise.
+ * ESRCH means "no such process" (dead); EPERM means the process exists but
+ * belongs to another user, which still counts as alive for fencing purposes.
+ */
+function defaultProcessAlive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return !(error && error.code === 'ESRCH')
+  }
+}
+
 export class MirrorJournal {
   constructor({ env = process.env, file, fs, renameDelaysMs, sleep, pid, now, randomId, logger } = {}) {
     this.file = file ?? join(dataDir(env), 'mirror-journal.json')
@@ -154,7 +169,10 @@ export class MirrorJournal {
       const seq = next.nextSeq
       next.nextSeq += 1
       const id = `${seq}-${randomUUID()}`
-      const tx = { id, seq, type, ocId, dshId }
+      // Record the writing process so a later recovery can tell whether the
+      // intent's owner is still alive. Legacy intents (written before this
+      // field existed) simply lack `pid` and are never auto-pruned.
+      const tx = { id, seq, type, ocId, dshId, pid: process.pid }
       next.intents[id] = { ...tx, detail: detail === null ? null : { ...detail } }
       await writeJsonAtomic(this.file, next, this.writeOptions)
       this.state = next
@@ -233,6 +251,31 @@ export class MirrorJournal {
   busy() { return this.activeTx !== null }
   unresolved() { return Object.values(this.state?.intents ?? {}) }
   pendingReceiptIds() { return Object.keys(this.state?.receipts ?? {}) }
+
+  /**
+   * Abandon intents whose owning process is gone. An intent without a receipt
+   * fences every later effect, but the effect can never complete or be
+   * confirmed once the process that wrote the intent has died. When the
+   * recorded PID is no longer alive (and is not this process) the intent is
+   * removed so recovery can proceed; the return value lets the caller clean
+   * up type-specific residue (an import-root intent leaves a partial native
+   * session behind). Intents without a PID (legacy) or with a live PID —
+   * including this process's own in-flight transaction — are left untouched.
+   * @returns {Promise<Array>} the removed intents, in journal order
+   */
+  async pruneDeadIntents({ isAlive = defaultProcessAlive, currentPid = process.pid } = {}) {
+    return this.enqueue(async () => {
+      await this.load()
+      const stale = Object.values(this.state.intents).filter((intent) =>
+        Number.isInteger(intent.pid) && intent.pid > 0 && intent.pid !== currentPid && !isAlive(intent.pid))
+      if (stale.length === 0) return []
+      const next = structuredClone(this.state)
+      for (const intent of stale) delete next.intents[intent.id]
+      await writeJsonAtomic(this.file, next, this.writeOptions)
+      this.state = next
+      return stale
+    })
+  }
 
   /**
    * Apply every completed receipt, including every snapshot in a receipt.

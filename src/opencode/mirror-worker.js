@@ -338,8 +338,36 @@ export function createMirrorWorker({
     const journal = await loadJournal()
     if (!journal) return
     await journal.load()
+    let pruned = []
+    try {
+      pruned = await journal.pruneDeadIntents()
+    } catch (error) {
+      logger.warn?.(`[opencode-native] stale journal intent prune failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    let mapChanged = false
+    for (const intent of pruned) {
+      if (intent.type !== 'import-root' || typeof intent.dshId !== 'string' || !intent.dshId) continue
+      // The intent has no receipt, so its materialization never committed. The
+      // session it left behind is a partial transcript that the next import
+      // would otherwise "reuse" as complete (bootstrap's sessionsExist check),
+      // silently dropping the unwritten history. Remove it so the retry
+      // materializes fresh from OpenCode, the authoritative source.
+      try {
+        await deleteNative(ctx, { dshSessionId: intent.dshId }, { env, logger })
+      } catch (error) {
+        logger.warn?.(`[opencode-native] pruned import residue cleanup failed for ${intent.dshId}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      // A hydrating/pending/error mapping is already retry-eligible and will
+      // re-import now that the residue is gone. An 'active' mapping would be
+      // skipped as already imported, so drop it to force rediscovery.
+      const mapping = map.get(intent.ocId)
+      if (mapping && mapping.status === 'active') {
+        map.delete(intent.ocId)
+        mapChanged = true
+      }
+    }
     const recovered = journal.recover(map)
-    if (recovered.changed) await saveSessionMap(map, mapFile, env, mapOptions)
+    if (recovered.changed || mapChanged) await saveSessionMap(map, mapFile, env, mapOptions)
     const fresh = await loadSessionMap(mapFile, env)
     await journal.ack(journal.pendingReceiptIds(), fresh)
   }
