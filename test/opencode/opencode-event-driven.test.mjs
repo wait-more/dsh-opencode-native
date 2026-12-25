@@ -110,6 +110,7 @@ test('scoped shell observer applies shell.created/exited/deleted events immediat
 test('mirror worker mirrors new messages when an execution event arrives (event-driven, not polled)', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'oc-native-ev-sync-'))
   const env = { ...process.env, DSH_HOME: dir }
+  let worker = null
   try {
     const oc = 'ses_ev'
     await saveSessionMap(new Map([[oc, { openCodeSessionId: oc, dshSessionId: 'dsh-ev', agentId: 'opencode', cwd: 'C:\\w', status: 'active', lastMirroredMessageId: 'm1' }]]), undefined, env)
@@ -136,7 +137,7 @@ test('mirror worker mirrors new messages when an execution event arrives (event-
       }
     }
 
-    const worker = createMirrorWorker({
+    worker = createMirrorWorker({
       ctx: { logger: { info() {}, warn() {} }, sessions: { get: () => ({ snapshotEvents: () => [] }) } },
       env,
       client: { async getRecentMessages() { return messages } },
@@ -161,11 +162,21 @@ test('mirror worker mirrors new messages when an execution event arrives (event-
     push({ type: 'session.execution.started', sessionID: oc, payload: { type: 'session.execution.started', data: { sessionID: oc } } })
     push({ type: 'session.step.ended', sessionID: oc, payload: { type: 'session.step.ended', data: { sessionID: oc } } })
 
+    // The event-driven sync mirrors the new messages and persists the cursor
+    // asynchronously. Poll until the cursor actually lands on disk so the check
+    // does not race the worker's map save (which previously surfaced as a flaky
+    // 'm1' !== 'm3' assertion, then an ENOTEMPTY cleanup race on a leaked worker).
     const deadline = Date.now() + 3000
-    while (appended.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10))
+    let persistedCursor
+    while (Date.now() < deadline) {
+      if (appended.length > 0) persistedCursor = (await loadSessionMap(undefined, env)).get(oc)?.lastMirroredMessageId
+      if (persistedCursor === 'm3') break
+      await new Promise((r) => setTimeout(r, 10))
+    }
     assert.deepEqual(appended, [{ dshId: 'dsh-ev', ids: ['m2', 'm3'] }], 'event-driven sync mirrored the new messages')
-    assert.equal((await loadSessionMap(undefined, env)).get(oc).lastMirroredMessageId, 'm3')
-
-    await worker.stopAndWait()
-  } finally { await rm(dir, { recursive: true, force: true }) }
+    assert.equal(persistedCursor, 'm3', 'event-driven sync persisted the new cursor')
+  } finally {
+    if (worker) await worker.stopAndWait().catch(() => {})
+    await rm(dir, { recursive: true, force: true })
+  }
 })
