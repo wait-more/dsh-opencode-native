@@ -38,6 +38,12 @@ npm install dsh-opencode-native@latest
 git+https://github.com/wait-more/dsh-opencode-native.git
 ```
 
+### 环境要求
+
+- **OpenCode 2.6.x**：镜像事件流基于 EventV2，交互提问基于 Form API（已在 2.6.7 验证）；不支持 GlobalEvent v1。
+- **DeepSeek Harness 0.3.0-rc.5**（`engines.dsh: ^0.3.0-rc.5`）。
+- **Node.js ≥ 22**。
+
 ## 临时禁用与卸载
 
 > **卸载提醒**

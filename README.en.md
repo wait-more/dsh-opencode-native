@@ -38,6 +38,12 @@ The repository root also contains a plugin market `index.json`. Users can add th
 git+https://github.com/wait-more/dsh-opencode-native.git
 ```
 
+### Requirements
+
+- **OpenCode 2.6.x**: mirroring relies on the EventV2 event stream and the Form API for questions (verified against 2.6.7); GlobalEvent v1 is not supported.
+- **DeepSeek Harness 0.3.0-rc.5** (`engines.dsh: ^0.3.0-rc.5`).
+- **Node.js ≥ 22**.
+
 ## Temporary disable and uninstall
 
 > **Uninstall notice**
