@@ -15,8 +15,6 @@ window.__ModuleLoader__.load({
     const FORMS_URL = '/plugin/dsh-opencode-native/forms';
     const FORM_REPLY_URL = '/plugin/dsh-opencode-native/forms/reply';
     const FORM_CANCEL_URL = '/plugin/dsh-opencode-native/forms/cancel';
-    const JOBS_URL = '/plugin/dsh-opencode-native/jobs';
-    const JOBS_CANCEL_URL = '/plugin/dsh-opencode-native/jobs/cancel';
     const STATUS_URL = '/plugin/dsh-opencode-native/status';
     const LABEL = 'OpenCode 原生会话';
     let openCodeIds = new Set();
@@ -659,106 +657,6 @@ window.__ModuleLoader__.load({
       }, h(OpenCodeFormCard, { key: overlayForms[0].id, form: overlayForms[0], total: overlayForms.length }));
     }
 
-    const openCodeJobObservers = new Map();
-
-    function jobStatus(status, exit) {
-      if (status === 'running') return 'running';
-      if (status === 'exited') return Number(exit) === 0 ? 'done' : 'failed';
-      if (status === 'killed') return 'canceled';
-      if (status === 'timeout') return 'failed';
-      return 'waiting';
-    }
-
-    function jobActivityItem(sessionKey, job) {
-      const status = jobStatus(job.status, job.exit);
-      const command = String(job.command || job.id);
-      const description = [
-        job.pid ? `PID ${job.pid}` : null,
-        job.exit !== null && job.exit !== undefined ? `exit ${job.exit}` : null,
-        job.directory || null,
-      ].filter(Boolean);
-      const item = {
-        id: String(job.id),
-        status,
-        text: command,
-        time: status === 'running' && Number.isFinite(Number(job.startedAt)) ? Number(job.startedAt) : undefined,
-        details: { title: command, statusText: String(job.status || ''), description },
-      };
-      if (status === 'running' || status === 'waiting') {
-        item.onStop = async () => {
-          const response = await fetch(JOBS_CANCEL_URL, {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: { accept: 'application/json', 'content-type': 'application/json' },
-            body: JSON.stringify({ sessionId: sessionKey, shellId: String(job.id) }),
-          });
-          if (!response.ok) return false;
-          void pollJobs(sessionKey);
-          return true;
-        };
-      }
-      return item;
-    }
-
-    async function pollJobs(sessionKey) {
-      const state = openCodeJobObservers.get(sessionKey);
-      if (!state || state.inflight) return;
-      state.inflight = fetch(`${JOBS_URL}?sessionId=${encodeURIComponent(sessionKey)}`, {
-        credentials: 'same-origin',
-        headers: { accept: 'application/json' },
-        cache: 'no-store',
-      })
-        .then(async (response) => {
-          if (!response.ok) return null;
-          return response.json();
-        })
-        .then((data) => {
-          if (!data || !Array.isArray(data.jobs)) return;
-          const items = data.jobs.map((job) => jobActivityItem(sessionKey, job));
-          const signature = JSON.stringify(items);
-          if (signature === state.signature) return;
-          state.signature = signature;
-          state.items = items;
-          for (const listener of [...state.listeners]) listener();
-        })
-        .catch(() => {})
-        .finally(() => { state.inflight = null; });
-    }
-
-    function observeOpenCodeJobs(sessionId) {
-      const sessionKey = String(sessionId);
-      let state = openCodeJobObservers.get(sessionKey);
-      if (!state) {
-        state = { sessionKey, items: [], listeners: new Set(), timer: null, inflight: null, signature: '' };
-        openCodeJobObservers.set(sessionKey, state);
-      }
-      return {
-        getSnapshot: () => state.items,
-        subscribe: (listener) => {
-          state.listeners.add(listener);
-          if (state.timer === null) {
-            state.timer = setInterval(() => { void pollJobs(sessionKey); }, 1000);
-            void pollJobs(sessionKey);
-          }
-          return () => {
-            state.listeners.delete(listener);
-            if (state.listeners.size === 0 && state.timer !== null) {
-              clearInterval(state.timer);
-              state.timer = null;
-            }
-          };
-        },
-      };
-    }
-
-    function stopOpenCodeJobObservers() {
-      for (const state of openCodeJobObservers.values()) {
-        if (state.timer !== null) clearInterval(state.timer);
-        state.listeners.clear();
-      }
-      openCodeJobObservers.clear();
-    }
-
     const inject = ['slots', 'uiWorkspace'];
     function apply(ctx) {
       workspaceOpen = ctx.uiWorkspace || (typeof ctx.get === 'function' ? ctx.get('uiWorkspace') : null);
@@ -769,7 +667,7 @@ window.__ModuleLoader__.load({
         const timer = setInterval(() => { void refresh(); }, 2000);
         const formTimer = setInterval(() => { void refreshForms(); }, 1000);
         const statusTimer = setInterval(() => { void refreshStatus(); }, 1500);
-        return () => { clearInterval(timer); clearInterval(formTimer); clearInterval(statusTimer); listeners.clear(); stopOpenCodeJobObservers(); };
+        return () => { clearInterval(timer); clearInterval(formTimer); clearInterval(statusTimer); listeners.clear(); };
       }, 'opencode-native: session badge and new-session data');
       ctx.slots.inject('sidebar.session.row.trailing', () => ctx.slots.register(
         { name: 'sidebar.session.row.trailing', id: 'opencode-native.row-badge', order: 20 },
@@ -791,16 +689,6 @@ window.__ModuleLoader__.load({
         { name: 'shell.overlay', id: 'opencode-native.service-status', order: 980 },
         OpenCodeServiceNotice,
       ));
-      if (typeof ctx.inject === 'function') {
-        ctx.inject(['sessionPanelActivities'], (scope) => {
-          scope.effect(() => scope.sessionPanelActivities.register({
-            id: 'opencode-native.background-jobs',
-            title: () => 'OpenCode 后台任务',
-            order: 310,
-            observe: observeOpenCodeJobs,
-          }), 'opencode-native: session-scoped background jobs');
-        });
-      }
     }
     return { inject, apply };
   },

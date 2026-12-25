@@ -114,11 +114,15 @@ function defaultProcessAlive(pid) {
 }
 
 export class MirrorJournal {
-  constructor({ env = process.env, file, fs, renameDelaysMs, sleep, pid, now, randomId, logger } = {}) {
+  constructor({ env = process.env, file, fs, renameDelaysMs, sleep, pid, now, randomId, logger, epoch } = {}) {
     this.file = file ?? join(dataDir(env), 'mirror-journal.json')
     this.state = null
     this.activeTx = null
     this.queue = Promise.resolve()
+    // One epoch per journal instance (i.e. per plugin load). Intents carry it
+    // so a reloaded plugin sharing the host process can tell its own in-flight
+    // intents apart from orphans left by the previous instance.
+    this.epoch = epoch ?? randomUUID()
     // Preserve explicitly supplied falsy values (for example pid: 0 in tests).
     this.writeOptions = {}
     for (const key of ['fs', 'renameDelaysMs', 'sleep', 'pid', 'now', 'randomId', 'logger']) if (Object.hasOwn(arguments[0] ?? {}, key)) this.writeOptions[key] = arguments[0][key]
@@ -172,7 +176,9 @@ export class MirrorJournal {
       // Record the writing process so a later recovery can tell whether the
       // intent's owner is still alive. Legacy intents (written before this
       // field existed) simply lack `pid` and are never auto-pruned.
-      const tx = { id, seq, type, ocId, dshId, pid: process.pid }
+      // `epoch` additionally identifies the plugin instance: a reloaded plugin
+      // reuses the host PID, so only the epoch can prove an intent is orphaned.
+      const tx = { id, seq, type, ocId, dshId, pid: process.pid, epoch: this.epoch }
       next.intents[id] = { ...tx, detail: detail === null ? null : { ...detail } }
       await writeJsonAtomic(this.file, next, this.writeOptions)
       this.state = next
@@ -253,21 +259,27 @@ export class MirrorJournal {
   pendingReceiptIds() { return Object.keys(this.state?.receipts ?? {}) }
 
   /**
-   * Abandon intents whose owning process is gone. An intent without a receipt
+   * Abandon intents whose owning writer is gone. An intent without a receipt
    * fences every later effect, but the effect can never complete or be
-   * confirmed once the process that wrote the intent has died. When the
-   * recorded PID is no longer alive (and is not this process) the intent is
-   * removed so recovery can proceed; the return value lets the caller clean
-   * up type-specific residue (an import-root intent leaves a partial native
-   * session behind). Intents without a PID (legacy) or with a live PID —
-   * including this process's own in-flight transaction — are left untouched.
+   * confirmed once its writer has died. Two shapes of dead writer are pruned:
+   * - the recorded PID is no longer alive (and is not this process);
+   * - the recorded PID is this process but the intent carries a different (or
+   *   missing) epoch: a plugin reload reuses the host PID, so a same-PID intent
+   *   that this instance did not write belongs to a previous plugin load whose
+   *   import was cancelled mid-flight at dispose. The current instance stamps
+   *   every intent with its own epoch, so its live transactions never match.
+   * The return value lets the caller clean up type-specific residue (an
+   * import-root intent leaves a partial native session behind). Intents
+   * without a PID (legacy) are left untouched.
    * @returns {Promise<Array>} the removed intents, in journal order
    */
-  async pruneDeadIntents({ isAlive = defaultProcessAlive, currentPid = process.pid } = {}) {
+  async pruneDeadIntents({ isAlive = defaultProcessAlive, currentPid = process.pid, currentEpoch = this.epoch } = {}) {
     return this.enqueue(async () => {
       await this.load()
       const stale = Object.values(this.state.intents).filter((intent) =>
-        Number.isInteger(intent.pid) && intent.pid > 0 && intent.pid !== currentPid && !isAlive(intent.pid))
+        Number.isInteger(intent.pid) && intent.pid === currentPid
+          ? intent.epoch !== currentEpoch
+          : Number.isInteger(intent.pid) && intent.pid > 0 && !isAlive(intent.pid))
       if (stale.length === 0) return []
       const next = structuredClone(this.state)
       for (const intent of stale) delete next.intents[intent.id]

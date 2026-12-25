@@ -102,6 +102,23 @@ function messageKey(message) {
   return `text:${message.role}:${clamp(messageContentText(message), 160)}`;
 }
 
+/**
+ * The newest user-role input is a DSH jobs completion notice: the turn was
+ * opened (or resumed) by an owned job settling, not by the user. Only the
+ * OpenCode mirror treats this as "nothing to forward" — its conversation
+ * lives in OpenCode, whose own synthetic wake is the completion path.
+ */
+function endsWithJobsNotice(messages) {
+  if (!Array.isArray(messages)) return false;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (!message || message.role !== 'user') continue;
+    const source = message.source;
+    return Boolean(source && typeof source === 'object' && source.kind === 'tool-jobs');
+  }
+  return false;
+}
+
 function modelOptionOf(configOptions) {
   if (!Array.isArray(configOptions)) return null;
   const selects = configOptions.filter((option) => option && option.type === 'select');
@@ -1102,7 +1119,15 @@ export function createAcpChatProvider({
   function buildPrompt(options, connection) {
     const messages = Array.isArray(options.messages) ? options.messages : [];
     const users = messages.filter((message) => isGenuineUserMessage(message) && messageContentText(message).trim().length > 0);
-    if (users.length === 0) return { error: 'ACP chat needs a text user message.' };
+    if (users.length === 0) {
+      // A completion-notice wake on a session without genuine user history
+      // still has nothing to forward; finish silently instead of surfacing
+      // a prompt error on a turn the user never opened.
+      if (connection.agent && connection.agent.id === 'opencode' && endsWithJobsNotice(messages)) {
+        return { silent: true, keys: [], fresh: false };
+      }
+      return { error: 'ACP chat needs a text user message.' };
+    }
     // OpenCode owns the actual conversation and may receive prompts from the
     // TUI/mobile directly. The mirror writes those into the DSH transcript so
     // they become visible, but they are not queued DSH prompts. Only messages
@@ -1114,6 +1139,22 @@ export function createAcpChatProvider({
       }
       const submitted = users.filter(isDshSubmittedUserMessage);
       const candidates = submitted.length > 0 ? submitted : [users[users.length - 1]];
+      // Every settled owned job wakes the mirror Agent with a tool-jobs
+      // notice. OpenCode owns the conversation and its own synthetic wake
+      // already reports completions, so such a turn has nothing to forward:
+      // reprompting the newest user message would make OpenCode regenerate
+      // it, whose output settles another owned job and wakes the mirror
+      // again — the self-exciting loop. On a fresh connection the stale
+      // submissions only look fresh because sentKeys died with the old
+      // connection; they are already inside OpenCode and must not be
+      // resent. A genuine unsent submission that merely precedes the
+      // notice (settled while this turn was starting) is still forwarded.
+      if (endsWithJobsNotice(messages)) {
+        const preFresh = candidates.filter((message) => !connection.sentKeys.has(messageKey(message)));
+        if (preFresh.length === 0 || (connection.resumed && !connection.hasPrompted)) {
+          return { silent: true, keys: [], fresh: false };
+        }
+      }
       const resumedFresh = connection.resumed && !connection.hasPrompted;
       if (resumedFresh) {
         for (const message of candidates.slice(0, -1)) connection.sentKeys.add(messageKey(message));
@@ -1219,6 +1260,15 @@ export function createAcpChatProvider({
     if (plan.error !== undefined) {
       connection.unreserve();
       yield { type: 'finish', reason: errorFinish(plan.error, 'ACP_NO_PROMPT') };
+      return;
+    }
+    if (plan.silent === true) {
+      // Completion-notice wake: nothing user-authored to forward to
+      // OpenCode. Finish the turn without prompting the agent and without
+      // spending a model call.
+      connection.unreserve();
+      traceImport(process.env, 'chat.silentWake', { sessionId, agentId: agent.id });
+      yield { type: 'finish', reason: stopFinish() };
       return;
     }
     if (options.signal?.aborted) {

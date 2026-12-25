@@ -39,7 +39,7 @@ import { withSessionMapLock } from './opencode/map-lock.js';
 import { resolveImportConcurrency } from './opencode/concurrency.js';
 import { createFormService, FormServiceError } from './opencode/forms.js';
 import { createNativeQuestionBridge } from './opencode/native-questions.js';
-import { createScopedShellObserver } from './opencode/scoped-shells.js';
+import { createNativeShellJobBridge } from './opencode/native-jobs.js';
 import { traceImport } from './opencode/trace.js';
 
 const PREFIX = '/acp-agents';
@@ -245,7 +245,7 @@ export function apply(ctx) {
   const manager = createAcpManager(ctx);
   let mirrorWorker = null;
   let formService = null;
-  let scopedShellJobs = null;
+  let nativeShellJobs = null;
   let sessionListTimer = null;
   let sessionListPublishing = false;
   const nativeQuestionBridge = createNativeQuestionBridge({ ctx, logger: ctx.logger ?? console });
@@ -299,8 +299,10 @@ export function apply(ctx) {
       childImportConcurrency: subagentConcurrency,
       catalogCleanup,
       // Shell lifecycle events ride the mirror worker's single OpenCode event
-      // stream; forward them to the scoped shell observer for instant status.
-      onShellEvent: (event) => { try { scopedShellJobs?.handleShellEvent?.(event) } catch { /* observer */ } },
+      // stream; forward them for instant native job registration/settlement.
+      onShellEvent: (event) => {
+        try { nativeShellJobs?.handleShellEvent?.(event) } catch { /* bridge */ }
+      },
       // Session created/deleted trigger an immediate session-list republish.
       onSessionLifecycle: () => { void publishSessionList() },
       // The OpenCode model catalog changed: re-probe the ACP agent so DSH's
@@ -368,6 +370,15 @@ export function apply(ctx) {
             delete mapping.importFailures
             delete mapping.nextImportAt
             delete mapping.error
+            // The session just became mirrorable. OpenCode shells already
+            // running for it can never emit a future shell.created event we
+            // could act on, so only the polling fallback can find them: force
+            // an immediate bridge reconcile instead of waiting for the
+            // relaxed reconcile interval.
+            try {
+              const pending = nativeShellJobs?.tick?.({ force: true })
+              if (pending && typeof pending.catch === 'function') pending.catch(() => { /* next interval retries */ })
+            } catch { /* best effort */ }
           } else {
             const failures = (Number(mapping.importFailures) || 0) + 1
             mapping.importFailures = failures
@@ -383,8 +394,12 @@ export function apply(ctx) {
     mirrorWorker.start();
     formService = createFormService({ client, env: process.env, logger: ctx.logger ?? console, nativeBridge: nativeQuestionBridge });
     formService.start();
-    scopedShellJobs = createScopedShellObserver({ ctx, client, env: process.env, logger: ctx.logger ?? console });
-    scopedShellJobs.start();
+    // Register running OpenCode shells as session-owned DSH native jobs so the
+    // native jobs UI shows them scoped to their owning session (not globally)
+    // and any other plugin reading ctx.jobs sees them natively. Owned jobs
+    // require the owner's live Agent, so the bridge leases it per job.
+    nativeShellJobs = createNativeShellJobBridge({ ctx, client, env: process.env, logger: ctx.logger ?? console, releaseSession: (dshSessionId) => mirrorWorker.releaseNativeSession(dshSessionId) });
+    nativeShellJobs.start();
     void cleanupLegacyUnownedShellJobs(ctx, ctx.logger ?? console);
     startSessionListRepublisher();
   }
@@ -392,11 +407,11 @@ export function apply(ctx) {
   function stopImportRuntime() {
     if (serviceRecoveryTimer !== null) { clearInterval(serviceRecoveryTimer); serviceRecoveryTimer = null }
     try { formService?.stop?.() } catch { /* ignore */ }
-    try { scopedShellJobs?.stop?.() } catch { /* ignore */ }
+    try { nativeShellJobs?.stop?.() } catch { /* ignore */ }
     try { mirrorWorker?.stop?.() } catch { /* ignore */ }
     try { importQueue?.stop?.() } catch { /* ignore */ }
     formService = null;
-    scopedShellJobs = null;
+    nativeShellJobs = null;
     mirrorWorker = null;
     importQueue = null;
   }
@@ -543,25 +558,6 @@ export function apply(ctx) {
     },
   });
 
-  const disposeJobsRoute = ctx.webServer.register({
-    kind: 'exact',
-    path: '/plugin/dsh-opencode-native/jobs',
-    async handler(request, response) {
-      if ((request.method || 'GET') !== 'GET') {
-        respond(request, response, 405, { ok: false, error: 'method-not-allowed' });
-        return;
-      }
-      const url = new URL(request.url || '/', 'http://dsh.invalid');
-      const sessionId = url.searchParams.get('sessionId') || '';
-      if (!sessionId) {
-        respond(request, response, 400, { ok: false, error: 'session-required' });
-        return;
-      }
-      const jobs = scopedShellJobs?.list?.().filter((job) => job.dshSessionId === sessionId) || [];
-      respond(request, response, 200, { ok: true, jobs });
-    },
-  });
-
   const disposeStatusRoute = ctx.webServer.register({
     kind: 'exact',
     path: '/plugin/dsh-opencode-native/status',
@@ -579,32 +575,6 @@ export function apply(ctx) {
           attempts: openCodeStatus.attempts,
         },
       });
-    },
-  });
-
-  const disposeJobsCancelRoute = ctx.webServer.register({
-    kind: 'exact',
-    path: '/plugin/dsh-opencode-native/jobs/cancel',
-    async handler(request, response) {
-      if ((request.method || 'GET') !== 'POST') {
-        respond(request, response, 405, { ok: false, error: 'method-not-allowed' });
-        return;
-      }
-      try {
-        const body = await readJsonBody(request);
-        if (!body || typeof body.sessionId !== 'string' || typeof body.shellId !== 'string') {
-          respond(request, response, 400, { ok: false, error: 'session-and-shell-required' });
-          return;
-        }
-        const ok = await scopedShellJobs?.cancel(body.shellId, body.sessionId);
-        if (!ok) {
-          respond(request, response, 404, { ok: false, error: 'job-not-found' });
-          return;
-        }
-        respond(request, response, 200, { ok: true });
-      } catch (error) {
-        respond(request, response, 500, { ok: false, error: error instanceof Error ? error.message : String(error) });
-      }
     },
   });
 
@@ -933,8 +903,6 @@ export function apply(ctx) {
       }
       try { disposeIconDataRoute(); } catch { /* ignore */ }
       try { disposeStatusRoute(); } catch { /* ignore */ }
-      try { disposeJobsRoute(); } catch { /* ignore */ }
-      try { disposeJobsCancelRoute(); } catch { /* ignore */ }
       try { disposeNewSessionIntentRoute(); } catch { /* ignore */ }
       try { disposePriorityImportRoute(); } catch { /* ignore */ }
       try { disposeFormsRoute(); } catch { /* ignore */ }
@@ -943,7 +911,7 @@ export function apply(ctx) {
       try { formService?.stop(); } catch { /* ignore */ }
       stopServiceTimers();
       if (sessionListTimer !== null) { clearInterval(sessionListTimer); sessionListTimer = null }
-      try { scopedShellJobs?.stop(); } catch { /* ignore */ }
+      try { nativeShellJobs?.stop(); } catch { /* ignore */ }
       // Stop tombstone rewrites before mirror cleanup deletes session logs.
       try { catalogCleanup.dispose(); } catch { /* ignore */ }
       try { await mirrorWorker?.stopAndWait?.(); } catch { /* ignore */ }

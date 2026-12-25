@@ -300,6 +300,58 @@ await test('OpenCode sends only new DSH submissions, never mirrored TUI/mobile u
   }
 });
 
+await test('OpenCode finishes completion-notice wakes silently without reprompting', async () => {
+  const logPath = join(cwd, 'notice-wake.log');
+  const rig = createRig({ env: { MOCK_ACP_LOG: logPath }, cap: 5, agentId: 'opencode' });
+  try {
+    const mirrored = [{ id: 'mirror-1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'E23 的 B5 站位再调一下' }] }];
+    const submitted = { id: 'dsh-rpc-1', role: 'user', source: { kind: 'user', rpcId: 'rpc-notice-1' }, content: [{ type: 'text', text: 'B5 改成纯画面' }] };
+    const notice = { id: 'notice-1', role: 'user', source: { kind: 'tool-jobs', form: 'notice', summary: 'shell job finished' }, content: [{ type: 'text', text: 'background job shell-1 (shell: job) finished [status: completed]. Read its output with job_output.' }] };
+    const first = await rig.prompt('s', [...mirrored, submitted]);
+    assert.equal(finishOf(first).kind, 'stop');
+    assert.equal(readLog(logPath).filter((entry) => entry.method === 'session/prompt').length, 1);
+    // A completion notice wakes the mirror Agent. Nothing new was submitted,
+    // so the turn must finish silently — the stale message must NOT be
+    // resent (that self-excited the OpenCode regeneration loop).
+    const wake = await rig.prompt('s', [...mirrored, submitted, notice]);
+    assert.equal(finishOf(wake).kind, 'stop');
+    assert.equal(textOf(wake), '');
+    assert.equal(readLog(logPath).filter((entry) => entry.method === 'session/prompt').length, 1, 'a notice wake must not prompt again');
+    // A genuine new message after the notice is still forwarded.
+    const next = { id: 'dsh-rpc-2', role: 'user', source: { kind: 'user', rpcId: 'rpc-notice-2' }, content: [{ type: 'text', text: '只改 B6' }] };
+    const after = await rig.prompt('s', [...mirrored, submitted, notice, next]);
+    assert.equal(finishOf(after).kind, 'stop');
+    const prompts = readLog(logPath).filter((entry) => entry.method === 'session/prompt');
+    assert.equal(prompts.length, 2);
+    assert.equal(prompts[1].text, '只改 B6');
+    rig.disposeSession('s');
+  } finally {
+    await rig.provider.dispose();
+  }
+});
+
+await test('OpenCode notice wakes on a resumed connection never resend stale submissions', async () => {
+  const logPath = join(cwd, 'resume-wake.log');
+  const rig = createRig({ env: { MOCK_ACP_LOAD: '1', MOCK_ACP_LOG: logPath }, cap: 0, agentId: 'opencode' });
+  try {
+    const submitted = { id: 'dsh-rpc-1', role: 'user', source: { kind: 'user', rpcId: 'rpc-resume-1' }, content: [{ type: 'text', text: '第一句话' }] };
+    const notice = { id: 'notice-1', role: 'user', source: { kind: 'tool-jobs', form: 'notice' }, content: [{ type: 'text', text: 'background job shell-9 finished' }] };
+    await rig.prompt('s', [submitted]);
+    await waitFor(() => rig.provider.connectionIds().length === 0);
+    assert.equal(readLog(logPath).filter((entry) => entry.method === 'session/prompt').length, 1);
+    // The resumed connection lost sentKeys, so the stale submission "looks"
+    // fresh. A trailing notice must still resolve to a silent turn instead
+    // of resending the message OpenCode already has.
+    const wake = await rig.prompt('s', [submitted, notice]);
+    assert.equal(finishOf(wake).kind, 'stop');
+    assert.equal(textOf(wake), '');
+    assert.equal(readLog(logPath).filter((entry) => entry.method === 'session/prompt').length, 1, 'a resumed notice wake must not resend the stale submission');
+    rig.disposeSession('s');
+  } finally {
+    await rig.provider.dispose();
+  }
+});
+
 await test('a selected model is applied with set_config_option', async () => {
   const chunks = await prompt('model switch', { model: 'mock-2' });
   assert.match(textOf(chunks), /pong \[mock-2\]: model switch/);

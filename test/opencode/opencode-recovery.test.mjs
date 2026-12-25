@@ -118,8 +118,18 @@ test('unresolved intent fences further native effects', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'oc-native-fence-'))
   const env = { ...process.env, DSH_HOME: dir }
   try {
-    const journal = await new MirrorJournal({ env }).load()
-    await journal.begin({ type: 'append', ocId: 'oc-fence', dshId: 'dsh-fence' })
+    // A legacy intent without a PID can never be pruned, so it keeps fencing
+    // every later effect. (Same-PID intents from an earlier plugin instance
+    // carry a foreign epoch and are pruned instead — see the prune tests.)
+    await mkdir(join(dir, 'opencode-native'), { recursive: true })
+    await writeFile(join(dir, 'opencode-native', 'mirror-journal.json'), JSON.stringify({
+      version: 1,
+      nextSeq: 2,
+      intents: {
+        '1-fence': { id: '1-fence', seq: 1, type: 'append', ocId: 'oc-fence', dshId: 'dsh-fence', detail: null },
+      },
+      receipts: {},
+    }, null, 2))
     let appends = 0
     const worker = createMirrorWorker({
       ctx: { logger: { info() {}, warn() {}, error() {} }, sessions: { get: () => null } },
@@ -322,26 +332,52 @@ test('pruneDeadIntents removes only intents whose owner process is gone', async 
   }
 })
 
-test('pruneDeadIntents never touches the current process or a legacy intent', async () => {
+test('pruneDeadIntents prunes same-process intents from earlier plugin instances but keeps current-epoch and legacy intents', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'oc-native-prune-mine-'))
   const env = { ...process.env, DSH_HOME: dir }
   try {
     await mkdir(join(dir, 'opencode-native'), { recursive: true })
-    await writeFile(join(dir, 'opencode-native', 'mirror-journal.json'), JSON.stringify({
+    const journalFile = join(dir, 'opencode-native', 'mirror-journal.json')
+    await writeFile(journalFile, JSON.stringify({
       version: 1,
-      nextSeq: 3,
+      nextSeq: 5,
       intents: {
-        '1-mine': { id: '1-mine', seq: 1, type: 'append', ocId: 'oc-mine', dshId: 'dsh-mine', detail: null, pid: process.pid },
-        '2-legacy': { id: '2-legacy', seq: 2, type: 'append', ocId: 'oc-legacy', dshId: 'dsh-legacy', detail: null },
+        // A plugin reload reuses the host PID: a same-PID intent whose epoch is
+        // missing (older plugin version) or differs (previous plugin instance)
+        // was written by a writer that no longer exists and must be pruned.
+        '1-orphan': { id: '1-orphan', seq: 1, type: 'append', ocId: 'oc-orphan', dshId: 'dsh-orphan', detail: null, pid: process.pid },
+        '2-stale-epoch': { id: '2-stale-epoch', seq: 2, type: 'append', ocId: 'oc-stale', dshId: 'dsh-stale', detail: null, pid: process.pid, epoch: 'previous-instance' },
+        // This instance's own epoch and the PID-less legacy intent survive.
+        '3-current': { id: '3-current', seq: 3, type: 'append', ocId: 'oc-current', dshId: 'dsh-current', detail: null, pid: process.pid, epoch: 'test-epoch' },
+        '4-legacy': { id: '4-legacy', seq: 4, type: 'append', ocId: 'oc-legacy', dshId: 'dsh-legacy', detail: null },
       },
       receipts: {},
     }, null, 2))
-    const journal = await new MirrorJournal({ env }).load()
-    // Even with isAlive reporting everything dead, this process's own intent
-    // (pid === currentPid) and the PID-less legacy intent must survive.
+    const journal = await new MirrorJournal({ env, epoch: 'test-epoch' }).load()
+    // Even with isAlive reporting everything dead, this instance's own epoch
+    // and the PID-less legacy intent must survive.
+    const pruned = await journal.pruneDeadIntents({ isAlive: () => false, currentPid: process.pid })
+    assert.deepEqual(pruned.map((intent) => intent.id), ['1-orphan', '2-stale-epoch'])
+    assert.deepEqual(Object.keys(journal.state.intents), ['3-current', '4-legacy'])
+    const onDisk = JSON.parse(await readFile(journalFile, 'utf8'))
+    assert.deepEqual(Object.keys(onDisk.intents), ['3-current', '4-legacy'])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('begin stamps the instance epoch and an in-flight transaction survives pruning', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-prune-live-'))
+  const env = { ...process.env, DSH_HOME: dir }
+  try {
+    await mkdir(join(dir, 'opencode-native'), { recursive: true })
+    const journal = await new MirrorJournal({ env, epoch: 'live-epoch' }).load()
+    const tx = await journal.begin({ type: 'import-root', ocId: 'oc-live', dshId: 'dsh-live' })
+    assert.equal(journal.state.intents[tx.id].epoch, 'live-epoch')
+    // A dead-process sweep must never fence this instance's own transaction.
     const pruned = await journal.pruneDeadIntents({ isAlive: () => false, currentPid: process.pid })
     assert.deepEqual(pruned, [])
-    assert.deepEqual(Object.keys(journal.state.intents), ['1-mine', '2-legacy'])
+    assert.ok(journal.state.intents[tx.id])
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

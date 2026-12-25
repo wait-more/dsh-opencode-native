@@ -4,7 +4,6 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseSseBlock, streamOpenCodeEvents } from '../../src/opencode/events.js'
-import { createScopedShellObserver } from '../../src/opencode/scoped-shells.js'
 import { createMirrorWorker } from '../../src/opencode/mirror-worker.js'
 import { loadSessionMap, saveSessionMap } from '../../src/opencode/session-map.js'
 
@@ -70,39 +69,6 @@ test('streamOpenCodeEvents with types:null yields every event type and reports h
   })) events.push(event)
   assert.deepEqual(events.map((e) => e.type), ['session.execution.started', 'shell.created'], 'types:null passes execution and shell events')
   assert.equal(activity.length, 4, 'onActivity fired for each chunk including heartbeats')
-})
-
-// --- §9 integration: shell lifecycle events drive the scoped observer ---
-
-test('scoped shell observer applies shell.created/exited/deleted events immediately', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'oc-native-shell-ev-'))
-  const env = { ...process.env, DSH_HOME: dir }
-  try {
-    const oc = 'ses_shell'
-    await saveSessionMap(new Map([[oc, { openCodeSessionId: oc, dshSessionId: 'dsh-shell', agentId: 'opencode', cwd: 'C:\\w', status: 'active' }]]), undefined, env)
-    const observer = createScopedShellObserver({ ctx: {}, client: { async listShells() { return [] } }, env, logger: { warn() {} } })
-    await observer.tick() // populates the session index from the map
-
-    observer.handleShellEvent({ type: 'shell.created', payload: { type: 'shell.created', data: { info: { id: 'sh1', status: 'running', command: 'ls', cwd: 'C:\\w', metadata: { sessionID: oc } } } } })
-    let list = observer.list()
-    assert.equal(list.length, 1)
-    assert.equal(list[0].id, 'sh1')
-    assert.equal(list[0].dshSessionId, 'dsh-shell')
-    assert.equal(list[0].command, 'ls')
-    assert.equal(list[0].status, 'running')
-
-    observer.handleShellEvent({ type: 'shell.exited', payload: { type: 'shell.exited', data: { id: 'sh1', exit: 0, status: 'exited' } } })
-    list = observer.list()
-    assert.equal(list[0].status, 'exited')
-    assert.equal(list[0].exit, 0)
-
-    observer.handleShellEvent({ type: 'shell.deleted', payload: { type: 'shell.deleted', data: { id: 'sh1' } } })
-    assert.equal(observer.list().length, 0)
-
-    // A shell for a session that is not (yet) mapped is ignored; the reconcile tick picks it up later.
-    observer.handleShellEvent({ type: 'shell.created', payload: { type: 'shell.created', data: { info: { id: 'sh2', status: 'running', metadata: { sessionID: 'ses_unknown' } } } } })
-    assert.equal(observer.list().length, 0)
-  } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
 // --- §9 integration: an execution event triggers a targeted, debounced mirror sync ---

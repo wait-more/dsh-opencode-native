@@ -209,6 +209,19 @@ export async function appendExternalStep(ctx, dshSessionId, assistantMessage, { 
   const finish = typeof assistantMessage.finish === 'string' ? assistantMessage.finish : ''
   const isFinal = finish.length > 0 && finish !== 'tool-calls'
   return withWritableNativeSession(ctx, dshSessionId, async (session) => {
+    // Race guard: the OpenCode turn may have been interrupted while this step
+    // was in flight, and DSH already persisted an interrupted turn/end for it
+    // (a live abort, or the auto-closer of a cold write-open). Appending any
+    // step event now would land after that turn/end and corrupt the stored log
+    // (SessionFormatError: step after turn/end). Detect the closed turn and
+    // no-op; the streaming caller drops the stale open-turn marker so the
+    // completed-turn batch path can mirror any settled messages instead.
+    const prior = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : []
+    for (const event of prior) {
+      if (event && event.type === 'turn/end' && event.data && event.data.turn === turn) {
+        return report ? { value: false, wrote: false, turnClosed: true } : false
+      }
+    }
     const stepStartedAt = assistantMessage.time?.created
     let wroteAny = false
     if (!stepOpen) {
@@ -375,6 +388,7 @@ export function createMirrorWorker({
   eventSyncDebounceMs = 200,
   heartbeatTimeoutMs = 45000,
   warmSettleMs = 250,
+  coldStaleQuietMs = 900000,
   catalogCheckIntervalMs = 60000,
   onCatalogChanged = null,
   onShellEvent = null,
@@ -1090,7 +1104,20 @@ export function createMirrorWorker({
       return false
     }
     const newest = Array.isArray(recent) && recent.length > 0 ? recent[0] : null
-    if (!newest || newest.type !== 'idle') return false
+    if (!newest || newest.type !== 'idle') {
+      // The OpenCode turn has not emitted an idle marker. It may still be in
+      // flight (recent activity), or it may have ended or been interrupted
+      // without one — which would strand the mirrorOpenTurn marker forever,
+      // because the wait-live gate only cold-reconciles a turn whose OpenCode
+      // side already settled at idle. Cold-close once the session has been
+      // quiet long enough that the turn can no longer plausibly be running;
+      // otherwise keep waiting exactly as before. An actively producing turn
+      // keeps refreshing `newest`, so this never splits a live turn.
+      const newestAt = newest && newest.time && Number.isFinite(newest.time.created) ? newest.time.created : 0
+      const quietMs = newestAt > 0 ? Date.now() - newestAt : Number.POSITIVE_INFINITY
+      if (quietMs < coldStaleQuietMs) return false
+      traceImport(env, 'mirror.open-turn.cold-stale-quiet', { ocId, dshId: mapping.dshSessionId, turn: mapping.mirrorOpenTurn, quietMs: Math.round(quietMs) })
+    }
     try {
       await closeStaleColdOpenTurn(ctx, mapping.dshSessionId, {
         turn,
@@ -1660,6 +1687,7 @@ export function createMirrorWorker({
             mapping.mirrorBackgroundJobs = [...backgroundJobs]
             state.dirty = true
             let isFinal = false
+            let turnClosed = false
             await journaledEffect({
               type: 'append-step',
               ocId,
@@ -1668,6 +1696,8 @@ export function createMirrorWorker({
                 const outcome = await appendStep(ctx, dshId, message, { turn: mapping.mirrorOpenTurn, step: openStep, stepOpen, provider: 'acp-opencode', liveSessions, pendingBackgroundIds: [...backgroundJobs], report: true })
                 const value = outcome && typeof outcome === 'object' && 'value' in outcome ? outcome.value : outcome
                 isFinal = Boolean(value)
+                turnClosed = Boolean(outcome && typeof outcome === 'object' && outcome.turnClosed === true)
+                if (turnClosed) return outcome
                 seen.add(message.id)
                 mapping.mirrorOpenSeen = [...seen]
                 if (isFinal) {
@@ -1693,6 +1723,21 @@ export function createMirrorWorker({
               map,
             })
             state.dirty = true
+            if (turnClosed) {
+              // The native turn was closed (interrupted) while this step was in
+              // flight; appendStep no-oped to keep the stored log valid. Drop
+              // the stale open-turn marker so the next sync mirrors any settled
+              // messages through the completed-turn batch path instead of
+              // streaming into a closed turn forever.
+              const closedTurn = mapping.mirrorOpenTurn
+              delete mapping.mirrorOpenTurn
+              delete mapping.mirrorOpenStep
+              delete mapping.mirrorStepOpen
+              delete mapping.mirrorOpenSeen
+              traceImport(env, 'mirror.openturn.closed-race', { ocId, dshId, turn: Number.isInteger(closedTurn) ? closedTurn : null })
+              logger.info?.(`[opencode-native] native turn ${closedTurn} closed mid-stream for ${ocId}; dropped stale open-turn marker`)
+              break
+            }
             if (isFinal) {
               logger.info?.(`[opencode-native] final mirrored step ${mapping.mirrorOpenStep ?? openStep} closed turn ${ocId} -> ${dshId}`)
               if (releaseLiveSession(dshId, liveSessions)) await republishNativeRow(ctx, dshId, logger)

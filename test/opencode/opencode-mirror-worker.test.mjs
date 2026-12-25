@@ -729,6 +729,61 @@ test('a cold stale open turn is reconciled when OpenCode is idle, then pending c
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
+test('a cold stale open turn is cold-closed when OpenCode went quiet without an idle marker', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-cold-quiet-'))
+  const env = { ...process.env, DSH_HOME: dir }
+  try {
+    const oc = 'ses_cold_quiet'
+    const dshId = 'dsh-cold-quiet'
+    await saveSessionMap(new Map([[oc, {
+      openCodeSessionId: oc, dshSessionId: dshId, agentId: 'opencode', cwd: 'C:\\w',
+      status: 'active', lastMirroredMessageId: 'old', mirrorOpenTurn: 5, mirrorOpenStep: 1, mirrorStepOpen: false,
+    }]]), undefined, env)
+    // Native log: mirror turn 5 was opened but never closed — stranded by an
+    // interrupted turn, or by a plugin reload that left no idle marker behind.
+    const nativeEvents = [{ type: 'turn/start', seq: 0, time: 10, data: { turn: 5 } }]
+    // Newest-first; the newest message is a settled assistant reply with NO
+    // trailing idle, and it is OLD (30 min ago). The OpenCode turn ended or was
+    // interrupted without emitting idle, so the old wait-live gate would wait
+    // forever. The cold-stale reconcile must cold-close it once the session has
+    // been quiet past coldStaleQuietMs.
+    const staleAt = Date.now() - 30 * 60 * 1000
+    const recent = [
+      { id: 'a2', type: 'assistant', finish: 'stop', time: { created: staleAt, completed: staleAt }, content: [{ type: 'text', text: '模型回复' }] },
+      { id: 'u2', type: 'user', time: { created: staleAt - 1000 }, text: 'OpenCode 用户消息' },
+      { id: 'old', type: 'idle', time: { created: 10 } },
+    ]
+    const appended = []
+    const worker = createMirrorWorker({
+      ctx: {
+        logger: { info() {}, warn() {} },
+        sessions: { get: () => null },
+        sessionData: {
+          async open() {
+            return {
+              header: { id: dshId },
+              snapshotEvents: () => nativeEvents,
+              append(batch) { for (const event of batch) nativeEvents.push(event) },
+              async flush() {},
+              async close() {},
+            }
+          },
+        },
+      },
+      env,
+      client: { async getRecentMessages() { return recent } },
+      append: async (_ctx, _id, messages) => { appended.push(messages.map((message) => message.id)); return messages.length },
+      coldStaleQuietMs: 15 * 60 * 1000,
+    })
+    await worker.tick()
+    // The stranded turn is cold-closed and the marker dropped: no permanent freeze.
+    assert.ok(nativeEvents.some((event) => event.type === 'turn/end' && event.data && event.data.turn === 5), 'quiet stale open turn is cold-closed')
+    const saved = (await loadSessionMap(undefined, env)).get(oc)
+    assert.equal(saved.mirrorOpenTurn, undefined, 'quiet stale open-turn marker is dropped')
+    worker.stop()
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
 test('a cold open turn keeps waiting while OpenCode still has a turn in flight', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'oc-native-cold-wait-'))
   const env = { ...process.env, DSH_HOME: dir }
@@ -740,10 +795,13 @@ test('a cold open turn keeps waiting while OpenCode still has a turn in flight',
       status: 'active', lastMirroredMessageId: 'old', mirrorOpenTurn: 5, mirrorOpenStep: 1,
     }]]), undefined, env)
     const nativeEvents = [{ type: 'turn/start', seq: 0, time: 10, data: { turn: 5 } }]
-    // Newest message is a streaming assistant reply (no idle): the turn is live.
+    // Newest message is a streaming assistant reply (no idle) with a RECENT
+    // timestamp: the turn is live and still producing. The cold-stale reconcile
+    // only cold-closes a non-idle turn once the session has been quiet past
+    // coldStaleQuietMs, so a freshly-active turn must keep its marker.
     const recent = [
-      { id: 'a-stream', type: 'assistant', time: { created: 80 }, content: [{ type: 'text', text: 'streaming' }] },
-      { id: 'u2', type: 'user', time: { created: 70 }, text: 'OpenCode 用户消息' },
+      { id: 'a-stream', type: 'assistant', time: { created: Date.now() }, content: [{ type: 'text', text: 'streaming' }] },
+      { id: 'u2', type: 'user', time: { created: Date.now() - 1000 }, text: 'OpenCode 用户消息' },
       { id: 'old', type: 'idle', time: { created: 10 } },
     ]
     const appended = []
