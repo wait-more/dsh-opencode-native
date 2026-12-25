@@ -175,7 +175,8 @@ export class MirrorJournal {
       const id = `${seq}-${randomUUID()}`
       // Record the writing process so a later recovery can tell whether the
       // intent's owner is still alive. Legacy intents (written before this
-      // field existed) simply lack `pid` and are never auto-pruned.
+      // field existed) simply lack `pid`; recovery prunes those as replaced
+      // loads instead of fencing forever (see pruneDeadIntents).
       // `epoch` additionally identifies the plugin instance: a reloaded plugin
       // reuses the host PID, so only the epoch can prove an intent is orphaned.
       const tx = { id, seq, type, ocId, dshId, pid: process.pid, epoch: this.epoch }
@@ -261,25 +262,41 @@ export class MirrorJournal {
   /**
    * Abandon intents whose owning writer is gone. An intent without a receipt
    * fences every later effect, but the effect can never complete or be
-   * confirmed once its writer has died. Two shapes of dead writer are pruned:
+   * confirmed once its writer has died. Three shapes of dead writer are pruned:
    * - the recorded PID is no longer alive (and is not this process);
    * - the recorded PID is this process but the intent carries a different (or
    *   missing) epoch: a plugin reload reuses the host PID, so a same-PID intent
    *   that this instance did not write belongs to a previous plugin load whose
    *   import was cancelled mid-flight at dispose. The current instance stamps
    *   every intent with its own epoch, so its live transactions never match.
+   * - the intent records no PID at all: a legacy intent written before the
+   *   pid/epoch stamps existed. Every current build stamps both, and the
+   *   journal is a single-writer protocol per data directory, so an unstamped
+   *   intent can only belong to a replaced load. Keeping it would fence every
+   *   later effect forever with no self-healing path.
    * The return value lets the caller clean up type-specific residue (an
-   * import-root intent leaves a partial native session behind). Intents
-   * without a PID (legacy) are left untouched.
+   * import-root intent leaves a partial native session behind). Intents that
+   * carry this instance's epoch are live transactions and are never pruned.
    * @returns {Promise<Array>} the removed intents, in journal order
    */
   async pruneDeadIntents({ isAlive = defaultProcessAlive, currentPid = process.pid, currentEpoch = this.epoch } = {}) {
     return this.enqueue(async () => {
       await this.load()
-      const stale = Object.values(this.state.intents).filter((intent) =>
-        Number.isInteger(intent.pid) && intent.pid === currentPid
-          ? intent.epoch !== currentEpoch
-          : Number.isInteger(intent.pid) && intent.pid > 0 && !isAlive(intent.pid))
+      const stale = Object.values(this.state.intents).filter((intent) => {
+        if (Number.isInteger(intent.pid) && intent.pid === currentPid) {
+          // Same process: only a previous plugin load (foreign or missing
+          // epoch) is an orphan; this instance's own epoch survives.
+          return intent.epoch !== currentEpoch
+        }
+        if (Number.isInteger(intent.pid) && intent.pid > 0) {
+          // Another process: orphan only when its writer is gone.
+          return !isAlive(intent.pid)
+        }
+        // No recorded writer: an unstamped legacy intent from a replaced
+        // load. An intent that does carry an epoch never reaches this
+        // branch's prune (epoch !== undefined keeps it fenced).
+        return intent.epoch === undefined
+      })
       if (stale.length === 0) return []
       const next = structuredClone(this.state)
       for (const intent of stale) delete next.intents[intent.id]
