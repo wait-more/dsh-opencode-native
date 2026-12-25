@@ -210,6 +210,30 @@ export async function closeExternalOpenTurn(ctx, dshSessionId, { turn, step, ste
   }, liveSessions)
 }
 
+/**
+ * Close a stale mirror-opened turn on a COLD session, idempotently.
+ *
+ * DSH auto-persists an interrupted closer for an existing open turn when a cold
+ * Session is opened with mode:'write'. This helper opens the session the same
+ * way but appends turn/end only when that turn is genuinely still open in the
+ * resulting snapshot, so the auto-closer and an explicit close never both land
+ * (a double turn/end corrupts the stored log). Used only by the cold
+ * stale-open-turn reconciliation; a cold session never streams an open turn.
+ */
+export async function closeStaleColdOpenTurn(ctx, dshSessionId, { turn, step, stepOpen = false } = {}) {
+  if (!ctx || !dshSessionId || !Number.isInteger(turn)) return false
+  return withWritableNativeSession(ctx, dshSessionId, async (session) => {
+    const events = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : []
+    for (const event of events) {
+      if (event && event.type === 'turn/end' && event.data && event.data.turn === turn) return true
+    }
+    if (stepOpen && Number.isInteger(step)) session.append('step/end', { turn, step })
+    session.append('turn/end', { turn, reason: 'completed' })
+    await flushNativeWrite(ctx, session)
+    return true
+  })
+}
+
 /** Event types whose arrival triggers an immediate, targeted mirror sync. */
 const SESSION_SYNC_EVENT_TYPES = new Set([
   'session.execution.started',
@@ -647,6 +671,45 @@ export function createMirrorWorker({
     return true
   }
 
+  /**
+   * Cold Session carrying an open mirror turn: decide whether that turn is
+   * genuinely in flight or stale. OpenCode processes a session's turns one at a
+   * time, so an `idle` newest message means nothing is running and the mirror's
+   * open turn can only be a leftover (its OpenCode turn settled, or an
+   * interrupted-operation phantom). Stale turns are closed cold-safe (idempotent)
+   * and the marker dropped so the normal path mirrors pending content as
+   * completed turns; a still-running turn keeps waiting for DSH to attach.
+   * Returns true when a stale turn was reconciled.
+   */
+  async function reconcileColdStaleOpenTurn(ocId, mapping, state) {
+    const turn = mapping.mirrorOpenTurn
+    let recent = []
+    try {
+      recent = await client.getRecentMessages(ocId, { limit: 20 })
+    } catch {
+      return false
+    }
+    const newest = Array.isArray(recent) && recent.length > 0 ? recent[0] : null
+    if (!newest || newest.type !== 'idle') return false
+    try {
+      await closeStaleColdOpenTurn(ctx, mapping.dshSessionId, {
+        turn,
+        step: Number.isInteger(mapping.mirrorOpenStep) ? mapping.mirrorOpenStep : undefined,
+        stepOpen: mapping.mirrorStepOpen === true,
+      })
+    } catch (error) {
+      logger.warn?.(`[opencode-native] cold stale-open-turn reconcile failed for ${ocId}: ${error instanceof Error ? error.message : String(error)}`)
+      return false
+    }
+    delete mapping.mirrorOpenTurn
+    delete mapping.mirrorOpenStep
+    delete mapping.mirrorStepOpen
+    delete mapping.mirrorOpenSeen
+    state.dirty = true
+    traceImport(env, 'mirror.open-turn.cold-reconciled', { ocId, dshId: mapping.dshSessionId, turn })
+    return true
+  }
+
   async function inspectNativeOpenTurn(dshSessionId) {
     let events = []
     let live = null
@@ -1073,11 +1136,15 @@ export function createMirrorWorker({
     traceImport(env, 'mirror.mapping.enter', { ocId, dshId: mapping.dshSessionId, status: mapping.status, mirrorHidden: Boolean(mapping.mirrorHidden), mirrorOpenTurn: mapping.mirrorOpenTurn ?? null, skipDsh: skipDshTurn.has(mapping.dshSessionId) })
     const liveAtEntry = Boolean(ctx?.sessions?.get?.(mapping.dshSessionId))
     if (Number.isInteger(mapping.mirrorOpenTurn) && !liveAtEntry) {
-      // Opening a cold Session through sessionData.open(mode:'write')
-      // persists synthetic interrupted closers for an existing open turn.
-      // Never write into a cold open mirror turn; wait for DSH to attach.
-      traceImport(env, 'mirror.open-turn.wait-live', { ocId, dshId: mapping.dshSessionId, mirrorOpenTurn: mapping.mirrorOpenTurn })
-      return
+      // Opening a cold Session through sessionData.open(mode:'write') persists a
+      // synthetic interrupted-closer for an existing open turn, so never stream
+      // into a cold open mirror turn. But a turn whose OpenCode side already
+      // settled at idle is stale, not in flight: reconcile it cold-safe (idempotent
+      // close + drop the marker) instead of waiting forever for DSH to attach.
+      if (!(await reconcileColdStaleOpenTurn(ocId, mapping, state))) {
+        traceImport(env, 'mirror.open-turn.wait-live', { ocId, dshId: mapping.dshSessionId, mirrorOpenTurn: mapping.mirrorOpenTurn })
+        return
+      }
     }
     if (await recoverStaleOpenTurn(mapping)) {
       state.dirty = true

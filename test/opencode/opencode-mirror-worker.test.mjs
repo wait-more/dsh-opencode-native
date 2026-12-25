@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { appendExternalMessages, createMirrorWorker } from '../../src/opencode/mirror-worker.js'
+import { appendExternalMessages, closeStaleColdOpenTurn, createMirrorWorker } from '../../src/opencode/mirror-worker.js'
 import { loadSessionMap, saveSessionMap } from '../../src/opencode/session-map.js'
 import { notifyAcpTurnSettled, notifyAcpTurnStarted } from '../../src/mirror-events.js'
 
@@ -617,6 +617,162 @@ test('a compaction record between the cursor and the next idle does not stall mi
     assert.ok(types.includes('assistant/message'), 'assistant reply mirrored past the compaction record')
     const map = await loadSessionMap(undefined, env)
     assert.equal(map.get(oc).lastMirroredMessageId, 'idle2')
+    worker.stop()
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('closeStaleColdOpenTurn closes a still-open cold turn exactly once and is idempotent', async () => {
+  const events = [{ type: 'turn/start', seq: 0, time: 10, data: { turn: 5 } }]
+  let appended = 0
+  const ctx = {
+    sessions: { get: () => null, flush: async () => {} },
+    sessionData: {
+      async open() {
+        return {
+          header: { id: 'dsh-1' },
+          snapshotEvents: () => events,
+          append(batch) { for (const event of batch) { events.push(event); appended += 1 } },
+          async flush() {},
+          async close() {},
+        }
+      },
+    },
+  }
+  assert.equal(await closeStaleColdOpenTurn(ctx, 'dsh-1', { turn: 5, step: 2, stepOpen: true }), true)
+  const turnEnds = events.filter((event) => event.type === 'turn/end' && event.data && event.data.turn === 5)
+  assert.equal(turnEnds.length, 1, 'the open turn is closed with a single turn/end')
+  assert.ok(events.some((event) => event.type === 'step/end' && event.data && event.data.step === 2), 'an open step is closed first')
+  assert.equal(appended, 2)
+  // Second close: the persisted snapshot already proves the turn ended, so nothing is written again.
+  assert.equal(await closeStaleColdOpenTurn(ctx, 'dsh-1', { turn: 5 }), true)
+  assert.equal(events.filter((event) => event.type === 'turn/end' && event.data && event.data.turn === 5).length, 1, 'no double turn/end on a repeat close')
+  assert.equal(appended, 2, 'a repeat close writes nothing')
+})
+
+test('closeStaleColdOpenTurn yields to the DSH interrupted-closer instead of double-closing', async () => {
+  // Opening a cold Session with mode:'write' makes DSH persist a synthetic
+  // interrupted closer for the pre-existing open turn. The explicit close must
+  // detect it in the snapshot and append nothing (a second turn/end corrupts).
+  const events = [
+    { type: 'turn/start', seq: 0, time: 10, data: { turn: 5 } },
+    { type: 'turn/end', seq: 1, time: 20, data: { turn: 5, reason: 'interrupted' } },
+  ]
+  let appended = 0
+  const ctx = {
+    sessions: { get: () => null, flush: async () => {} },
+    sessionData: {
+      async open() {
+        return {
+          header: { id: 'dsh-1' },
+          snapshotEvents: () => events,
+          append(batch) { for (const event of batch) { events.push(event); appended += 1 } },
+          async flush() {},
+          async close() {},
+        }
+      },
+    },
+  }
+  assert.equal(await closeStaleColdOpenTurn(ctx, 'dsh-1', { turn: 5 }), true)
+  assert.equal(appended, 0, 'an auto-closed turn is not written again')
+  assert.equal(events.length, 2)
+})
+
+test('a cold stale open turn is reconciled when OpenCode is idle, then pending content mirrors', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-cold-reconcile-'))
+  const env = { ...process.env, DSH_HOME: dir }
+  try {
+    const oc = 'ses_cold_reconcile'
+    const dshId = 'dsh-cold-reconcile'
+    await saveSessionMap(new Map([[oc, {
+      openCodeSessionId: oc, dshSessionId: dshId, agentId: 'opencode', cwd: 'C:\\w',
+      status: 'active', lastMirroredMessageId: 'old', mirrorOpenTurn: 5, mirrorOpenStep: 1, mirrorStepOpen: false,
+    }]]), undefined, env)
+    // Native log: mirror turn 5 was opened but never closed (stale/phantom).
+    const nativeEvents = [{ type: 'turn/start', seq: 0, time: 10, data: { turn: 5 } }]
+    // Newest-first; the newest message is `idle`, so OpenCode has nothing running.
+    const recent = [
+      { id: 'idle2', type: 'idle', time: { created: 90 }, outcome: 'succeeded' },
+      { id: 'a2', type: 'assistant', finish: 'stop', time: { created: 80, completed: 85 }, content: [{ type: 'text', text: '模型回复' }] },
+      { id: 'u2', type: 'user', time: { created: 70 }, text: 'OpenCode 用户消息' },
+      { id: 'old', type: 'idle', time: { created: 10 } },
+    ]
+    const appended = []
+    const worker = createMirrorWorker({
+      ctx: {
+        logger: { info() {}, warn() {} },
+        sessions: { get: () => null },
+        sessionData: {
+          async open() {
+            return {
+              header: { id: dshId },
+              snapshotEvents: () => nativeEvents,
+              append(batch) { for (const event of batch) nativeEvents.push(event) },
+              async flush() {},
+              async close() {},
+            }
+          },
+        },
+      },
+      env,
+      client: { async getRecentMessages() { return recent } },
+      append: async (_ctx, _id, messages) => { appended.push(messages.map((message) => message.id)); return messages.length },
+    })
+    await worker.tick()
+    // The stale turn 5 is closed in the native log (idempotent cold close).
+    assert.ok(nativeEvents.some((event) => event.type === 'turn/end' && event.data && event.data.turn === 5), 'stale cold open turn is closed')
+    // Pending content is mirrored as one completed turn.
+    assert.deepEqual(appended, [['u2', 'a2', 'idle2']])
+    const saved = (await loadSessionMap(undefined, env)).get(oc)
+    assert.equal(saved.mirrorOpenTurn, undefined, 'stale open-turn marker is dropped')
+    assert.equal(saved.lastMirroredMessageId, 'idle2', 'cursor advances past the mirrored batch')
+    worker.stop()
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('a cold open turn keeps waiting while OpenCode still has a turn in flight', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-cold-wait-'))
+  const env = { ...process.env, DSH_HOME: dir }
+  try {
+    const oc = 'ses_cold_wait'
+    const dshId = 'dsh-cold-wait'
+    await saveSessionMap(new Map([[oc, {
+      openCodeSessionId: oc, dshSessionId: dshId, agentId: 'opencode', cwd: 'C:\\w',
+      status: 'active', lastMirroredMessageId: 'old', mirrorOpenTurn: 5, mirrorOpenStep: 1,
+    }]]), undefined, env)
+    const nativeEvents = [{ type: 'turn/start', seq: 0, time: 10, data: { turn: 5 } }]
+    // Newest message is a streaming assistant reply (no idle): the turn is live.
+    const recent = [
+      { id: 'a-stream', type: 'assistant', time: { created: 80 }, content: [{ type: 'text', text: 'streaming' }] },
+      { id: 'u2', type: 'user', time: { created: 70 }, text: 'OpenCode 用户消息' },
+      { id: 'old', type: 'idle', time: { created: 10 } },
+    ]
+    const appended = []
+    const worker = createMirrorWorker({
+      ctx: {
+        logger: { info() {}, warn() {} },
+        sessions: { get: () => null },
+        sessionData: {
+          async open() {
+            return {
+              header: { id: dshId },
+              snapshotEvents: () => nativeEvents,
+              append(batch) { for (const event of batch) nativeEvents.push(event) },
+              async flush() {},
+              async close() {},
+            }
+          },
+        },
+      },
+      env,
+      client: { async getRecentMessages() { return recent } },
+      append: async (_ctx, _id, messages) => { appended.push(messages.map((message) => message.id)); return messages.length },
+    })
+    await worker.tick()
+    // Still in flight: the marker is kept, the turn is not closed, nothing mirrors.
+    const saved = (await loadSessionMap(undefined, env)).get(oc)
+    assert.equal(saved.mirrorOpenTurn, 5, 'an in-flight turn keeps its open-turn marker')
+    assert.equal(nativeEvents.some((event) => event.type === 'turn/end' && event.data && event.data.turn === 5), false, 'the open turn is not closed while busy')
+    assert.deepEqual(appended, [], 'nothing is mirrored while the turn is in flight')
     worker.stop()
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
