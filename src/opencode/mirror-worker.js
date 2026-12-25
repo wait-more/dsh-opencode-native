@@ -134,7 +134,7 @@ async function warmLiveSessionForMirror(ctx, dshSessionId, liveSessions, logger,
 }
 
 /** detach() makes the DSH controller forget a cold row; restore the same native session in its list. */
-async function republishNativeRow(ctx, dshSessionId, logger) {
+export async function republishNativeRow(ctx, dshSessionId, logger) {
   try {
     await sleep(20)
     const sc = typeof ctx?.get === 'function' ? ctx.get('sessionController') : null
@@ -379,6 +379,7 @@ export function createMirrorWorker({
   onCatalogChanged = null,
   onShellEvent = null,
   onSessionLifecycle = null,
+  catalogCleanup = null,
 }) {
   let timer = null
   let running = false
@@ -616,6 +617,14 @@ export function createMirrorWorker({
       map,
     })
     logger.info?.(`[opencode-native] OpenCode session deleted; removed DSH mirror ${ocId} -> ${dshId}`)
+    // The core catalog is append-only: retire this child's entry in its
+    // parent's log so the parent's subagent tree loses the dead row.
+    if (catalogCleanup && mapping.kind === 'subagent' && mapping.parentDshSessionId) {
+      catalogCleanup.schedule(mapping.parentDshSessionId, dshId)
+    }
+    if (catalogCleanup) {
+      void catalogCleanup.dropRecord(dshId).catch(() => { /* derived cache loss is never fatal */ })
+    }
   }
 
   function waitForEventRetry(ms) {
@@ -2011,6 +2020,11 @@ export function createMirrorWorker({
       }
       kickChildImports(map)
       })
+      // Retry queue items that landed while a cleanup pass was in flight
+      // (cold parents only; live parents wait for the cleanup timer).
+      if (catalogCleanup && !disposed) {
+        void catalogCleanup.processDeferred({ allowLive: false }).catch(() => { /* contained per item */ })
+      }
     } catch (error) {
       if (error instanceof MirrorJournalBusyError) {
         traceImport(env, 'mirror.tick.defer-busy-journal', {})
@@ -2117,6 +2131,9 @@ export function createMirrorWorker({
     },
     start() {
       if (timer !== null || disposed) return
+      // While the worker runs, catalog cleanup must never rewrite a Session
+      // this worker actively mirrors (warm handle or in-flight ACP turn).
+      if (catalogCleanup) catalogCleanup.setWorker(true, (id) => liveSessions.has(id) || acpActive.has(id))
       timer = setInterval(() => { void requestTick() }, intervalMs)
       timer.unref?.()
       startCatalogWatch()
@@ -2139,6 +2156,7 @@ export function createMirrorWorker({
     },
     stop() {
       disposed = true
+      if (catalogCleanup) catalogCleanup.setWorker(false)
       if (timer !== null) clearInterval(timer)
       timer = null
       if (eventSyncTimer !== null) { clearTimeout(eventSyncTimer); eventSyncTimer = null }

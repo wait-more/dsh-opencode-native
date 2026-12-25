@@ -28,7 +28,8 @@
 import { createAcpManager } from './acp/manager.js';
 import { bootstrapOpenCodeNative, ensureOpenCodeAgent, republishActiveSessions, OPEN_CODE_PROVIDER } from './opencode/bootstrap.js';
 import { readOpenCodeService, createOpenCodeClient } from './opencode/source.js';
-import { createMirrorWorker } from './opencode/mirror-worker.js';
+import { createMirrorWorker, republishNativeRow } from './opencode/mirror-worker.js';
+import { createCatalogCleanup } from './opencode/catalog-cleanup.js';
 import { loadSessionMap, saveSessionMap } from './opencode/session-map.js';
 import { setNewSessionIntent } from './opencode/new-session.js';
 import { cleanupAllNativeMirrors, hideAllNativeMirrors } from './opencode/deletion.js';
@@ -248,6 +249,17 @@ export function apply(ctx) {
   let sessionListTimer = null;
   let sessionListPublishing = false;
   const nativeQuestionBridge = createNativeQuestionBridge({ ctx, logger: ctx.logger ?? console });
+  // The core subagent catalog is append-only; retire entries of deleted
+  // OpenCode sessions by tombstone-rewriting parent logs (catalog-cleanup.js).
+  // Created once for the plugin lifetime: the startup sweep also heals residue
+  // from deletions that happened while the plugin was down.
+  const catalogCleanup = createCatalogCleanup({
+    ctx,
+    env: process.env,
+    logger: ctx.logger ?? console,
+    republish: (dshSessionId) => republishNativeRow(ctx, dshSessionId, ctx.logger ?? console),
+  });
+  void catalogCleanup.sweep().catch(() => { /* best effort */ });
   let importQueue = null;
   let unloading = false;
   let initPromise = Promise.resolve(null);
@@ -285,6 +297,7 @@ export function apply(ctx) {
       client,
       intervalMs: 30000,
       childImportConcurrency: subagentConcurrency,
+      catalogCleanup,
       // Shell lifecycle events ride the mirror worker's single OpenCode event
       // stream; forward them to the scoped shell observer for instant status.
       onShellEvent: (event) => { try { scopedShellJobs?.handleShellEvent?.(event) } catch { /* observer */ } },
@@ -931,6 +944,8 @@ export function apply(ctx) {
       stopServiceTimers();
       if (sessionListTimer !== null) { clearInterval(sessionListTimer); sessionListTimer = null }
       try { scopedShellJobs?.stop(); } catch { /* ignore */ }
+      // Stop tombstone rewrites before mirror cleanup deletes session logs.
+      try { catalogCleanup.dispose(); } catch { /* ignore */ }
       try { await mirrorWorker?.stopAndWait?.(); } catch { /* ignore */ }
       try { importQueue?.stop(); } catch { /* ignore */ }
       // Wait for an in-flight startup bootstrap before clearing derived data,
