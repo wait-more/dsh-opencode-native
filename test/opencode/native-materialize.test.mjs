@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { appendNativeEventAt, translateOpenCodeMessages } from '../../src/opencode/native-materialize.js'
+import { appendNativeEventAt, translateOpenCodeMessages, materializeNativeSession } from '../../src/opencode/native-materialize.js'
 
 const valid = (events) => {
   const firstSurface = events.findIndex(([, data, opts]) => opts && opts.surfaceOp === 'append')
@@ -121,4 +121,68 @@ test('batched replay keeps OpenCode timestamps so DSH turn duration reflects rea
   assert.equal(persistedStart.time, 10_000)
   assert.equal(persistedEnd.time, 56_000)
   assert.ok(Date.now() > 1_000_000_000_000, 'global clock is restored after synchronous timed appends')
+})
+
+// --- materializeNativeSession: chunked driver over the incremental translator ---
+
+const mockNativeCtx = () => {
+  const appended = []
+  const calls = { create: 0, prepare: 0, enter: 0, announce: 0, sessionsFlush: 0, dataFlush: 0, detach: 0 }
+  const session = { append(type, data, opts) { appended.push({ type, data, opts }) } }
+  const ctx = {
+    sessionData: {
+      async create() { calls.create += 1; return { async flush() { calls.dataFlush += 1 } } },
+    },
+    sessions: {
+      prepare() { calls.prepare += 1; return session },
+      enter() { calls.enter += 1; return () => { calls.detach += 1 } },
+      announce() { calls.announce += 1 },
+      async flush() { calls.sessionsFlush += 1 },
+    },
+  }
+  return { ctx, appended, calls }
+}
+
+test('materializeNativeSession appends exactly the translated event stream and releases the resident session', async () => {
+  const messages = [
+    { type: 'user', text: '你好', time: { created: 1000 } },
+    { type: 'assistant', content: [{ type: 'text', text: 'hi' }], time: { created: 2000, completed: 2500 } },
+    { type: 'idle', time: { created: 3000 } },
+    { type: 'user', text: 'again', time: { created: 4000 } },
+    { type: 'assistant', content: [{ type: 'text', text: 'ok' }], time: { created: 5000, completed: 5500 } },
+  ]
+  const expected = translateOpenCodeMessages(messages).map(([type]) => type)
+  const { ctx, appended, calls } = mockNativeCtx()
+  await materializeNativeSession(ctx, { dshSessionId: 'dsh-x', messages })
+  assert.deepEqual(appended.map((event) => event.type), expected)
+  valid(appended.map(({ type, data, opts }) => [type, data, opts]))
+  assert.equal(calls.create, 1)
+  assert.equal(calls.dataFlush, 1)
+  assert.equal(calls.enter, 1)
+  assert.equal(calls.announce, 1)
+  assert.equal(calls.detach, 1)
+})
+
+test('materializeNativeSession flushes in bounded chunks without losing or reordering events', async () => {
+  // 450 user messages span more than one CHUNK_MESSAGES (400) chunk, so a
+  // single-shot materialization would flush once while the chunked driver
+  // flushes per chunk. The full event stream must still come out intact.
+  const messages = Array.from({ length: 450 }, (_, i) => ({ type: 'user', text: `msg ${i}`, time: { created: 1000 + i } }))
+  const expected = translateOpenCodeMessages(messages).map(([type]) => type)
+  const { ctx, appended, calls } = mockNativeCtx()
+  await materializeNativeSession(ctx, { dshSessionId: 'dsh-big', messages })
+  assert.deepEqual(appended.map((event) => event.type), expected)
+  assert.ok(calls.sessionsFlush >= 2, `expected chunked flushing, got ${calls.sessionsFlush}`)
+  assert.equal(calls.create, 1)
+})
+
+test('materializeNativeSession creates no header when there is nothing to translate', async () => {
+  const { ctx, calls } = mockNativeCtx()
+  await assert.rejects(() => materializeNativeSession(ctx, { dshSessionId: 'dsh-empty', messages: [] }), /no translatable messages/)
+  assert.equal(calls.create, 0)
+  assert.equal(calls.enter, 0)
+
+  const idle = mockNativeCtx()
+  await assert.rejects(() => materializeNativeSession(idle.ctx, { dshSessionId: 'dsh-idle', messages: [{ type: 'idle' }, { type: 'synthetic' }] }), /no translatable messages/)
+  assert.equal(idle.calls.create, 0)
 })

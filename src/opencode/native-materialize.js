@@ -39,19 +39,17 @@ function toolResultText(part) {
 }
 
 /**
- * Translate chronological OpenCode v2 messages into DSH Session events.
- * Pure function: no DSH runtime or filesystem, suitable for unit tests.
- *
- * Event time (fourth tuple item) is the original OpenCode message timestamp;
- * writers feed it to appendNativeEventAt so batched/replayed turns retain
- * their real wall duration instead of all sharing the import-time clock.
- * @returns {Array<[string, object, object?, number?]>} [type, data, opts?, time?]
+ * Incremental OpenCode→DSH event translator with persistent turn/step state.
+ * Feed messages one at a time via push(); call finish() after the last one to
+ * close the final turn. Materialization drives this in bounded chunks so a huge
+ * session neither exceeds the memory ceiling nor loses all progress if the
+ * process dies mid-import. Pure state machine: no DSH runtime or filesystem.
  */
-export function translateOpenCodeMessages(messages, {
+export function createOpenCodeMessageTranslator({
   provider = 'acp-opencode',
   systemHead = 'This conversation was imported from OpenCode. OpenCode owns its runtime and context; this DSH session is its native mirror.',
 } = {}) {
-  const events = []
+  let events = []
   let turn = 0
   let step = 0
   let open = false
@@ -105,12 +103,12 @@ export function translateOpenCodeMessages(messages, {
     open = false
     stepHasAssistant = false
   }
-  for (const message of messages || []) {
-    if (!message || typeof message !== 'object') continue
+  function emit(message) {
+    if (!message || typeof message !== 'object') return
     eventTime = timestamp(message.time?.created) || timestamp(message.time?.completed) || Date.now()
     if (message.type === 'user') {
       const text = userText(message)
-      if (!text) continue
+      if (!text) return
       if (turn !== 0) closeTurn()
       beginTurn()
       openStep(1)
@@ -120,17 +118,17 @@ export function translateOpenCodeMessages(messages, {
         source: { kind: 'user' },
         id: id(),
       }, { surfaceOp: 'append' }, eventTime || undefined])
-      continue
+      return
     }
     if (message.type === 'synthetic') {
       if (turn === 0 || idleAt > 0) pendingStartAt = eventTime
-      continue
+      return
     }
     if (message.type === 'idle') {
       idleAt = eventTime
-      continue
+      return
     }
-    if (message.type !== 'assistant') continue
+    if (message.type !== 'assistant') return
     // One OpenCode model/tool step maps to one native DSH step. Its assistant
     // text/tool-call blocks are followed immediately by that step's tool
     // events. Collapsing a whole turn into one message makes the UI place all
@@ -160,7 +158,7 @@ export function translateOpenCodeMessages(messages, {
     // (otherwise the turn would look like a completed user-only turn).
     const failureText = openCodeFailureText(message)
     if (failureText) blocks.push({ type: 'text', text: failureText })
-    if (blocks.length === 0) continue
+    if (blocks.length === 0) return
     if (turn === 0) beginTurn()
     if (!open) openStep(1)
     else if (stepHasAssistant) { closeStep(); openStep(step + 1) }
@@ -194,7 +192,39 @@ export function translateOpenCodeMessages(messages, {
     }
     stepHasAssistant = true
   }
-  if (turn !== 0) closeTurn()
+
+  return {
+    /** Process one message; return the events it produced (possibly empty). */
+    push(message) {
+      events = []
+      emit(message)
+      return events
+    },
+    /** After the last message, close any open turn; return trailing events. */
+    finish() {
+      events = []
+      if (turn !== 0) closeTurn()
+      return events
+    },
+  }
+}
+
+/**
+ * Translate chronological OpenCode v2 messages into DSH Session events.
+ * Pure function: no DSH runtime or filesystem, suitable for unit tests.
+ *
+ * Event time (fourth tuple item) is the original OpenCode message timestamp;
+ * writers feed it to appendNativeEventAt so batched/replayed turns retain
+ * their real wall duration instead of all sharing the import-time clock.
+ * @returns {Array<[string, object, object?, number?]>} [type, data, opts?, time?]
+ */
+export function translateOpenCodeMessages(messages, options = {}) {
+  const translator = createOpenCodeMessageTranslator(options)
+  const events = []
+  for (const message of messages || []) {
+    for (const event of translator.push(message)) events.push(event)
+  }
+  for (const event of translator.finish()) events.push(event)
   return events
 }
 
@@ -238,25 +268,56 @@ export async function materializeNativeSession(ctx, {
   descriptor = null,
 }) {
   if (!ctx || !dshSessionId) throw new Error('materializeNativeSession requires ctx and dshSessionId')
-  const events = translateOpenCodeMessages(messages, { provider })
-  if (events.length === 0) throw new Error('OpenCode session has no translatable messages')
+  const translator = createOpenCodeMessageTranslator({ provider })
+  let session = null
   let detach = null
-  try {
+  let appended = 0
+
+  const ensureSession = async () => {
+    if (session) return
     const data = await ctx.sessionData.create(dshSessionId, {
       ...(cwd ? { cwd } : {}),
       createdAt,
       ...(headerMeta && typeof headerMeta === 'object' ? headerMeta : {}),
     })
-    const session = ctx.sessions.prepare(data, { mode: 'create' })
+    session = ctx.sessions.prepare(data, { mode: 'create' })
     await data.flush()
     detach = ctx.sessions.enter(session)
     ctx.sessions.announce(session)
     // Let the persistence listener attach its live writer before events flow.
     await new Promise((resolve) => setTimeout(resolve, 300))
     if (descriptor && typeof descriptor === 'object') session.append('subagent/descriptor', descriptor)
+  }
+  const appendEvents = (events) => {
     for (const [type, payload, opts, time] of events) {
       appendNativeEventAt(session, type, payload, opts, time)
+      appended += 1
     }
+  }
+
+  try {
+    // Translate → append → flush in bounded chunks. A huge session (thousands
+    // of messages) then keeps only one chunk of events live at a time instead
+    // of the whole transcript, and every chunk is durable after its flush, so
+    // a process death mid-materialization no longer strands a header-only log.
+    const CHUNK_MESSAGES = 400
+    const list = Array.isArray(messages) ? messages : []
+    for (let i = 0; i < list.length; i += CHUNK_MESSAGES) {
+      const chunk = []
+      for (const message of list.slice(i, i + CHUNK_MESSAGES)) {
+        for (const event of translator.push(message)) chunk.push(event)
+      }
+      if (chunk.length === 0) continue
+      await ensureSession()
+      appendEvents(chunk)
+      await ctx.sessions.flush(session)
+    }
+    const tail = translator.finish()
+    if (tail.length > 0) {
+      await ensureSession()
+      appendEvents(tail)
+    }
+    if (appended === 0) throw new Error('OpenCode session has no translatable messages')
     if (model && model.provider && model.model) {
       session.append('model/selection', {
         provider: model.provider,
