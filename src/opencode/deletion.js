@@ -9,8 +9,8 @@ import { existsSync } from 'node:fs'
 import { readdir, rm, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
-import { loadSessionRecords, saveSessionRecords } from '../acp/store.js'
-import { loadSessionMap, saveSessionMap } from './session-map.js'
+import { loadConfig, loadSessionRecords, saveConfig, saveSessionRecords } from '../acp/store.js'
+import { dataDir, loadSessionMap, saveSessionMap } from './session-map.js'
 
 /** A source session is deleted only on an explicit 404 from GET /session/{id}. */
 export async function confirmOpenCodeDeleted(client, openCodeSessionId) {
@@ -176,13 +176,33 @@ export async function hideAllNativeMirrors({ ctx, env = process.env, logger = co
 }
 
 /**
+ * Remove the plugin's own ACP agent registration from the shared config and
+ * clear a default that points at it. saveConfig re-points a null default at
+ * the first remaining agent, so no ghost agent survives an uninstall.
+ */
+async function removePluginAgentRegistration({ agentId, logger }) {
+  try {
+    const config = await loadConfig()
+    const agents = config.agents.filter((entry) => !entry || entry.id !== agentId)
+    const removedAgent = agents.length !== config.agents.length
+    const defaultCleared = config.defaultAgent === agentId
+    if (!removedAgent && !defaultCleared) return false
+    await saveConfig({ ...config, agents, defaultAgent: defaultCleared ? null : config.defaultAgent })
+    return true
+  } catch (error) {
+    logger.warn?.(`[opencode-native] uninstall agent registration removal failed: ${error instanceof Error ? error.message : String(error)}`)
+    return false
+  }
+}
+
+/**
  * Clear every DSH-side mirror this plugin created when the plugin is unloaded.
  *
  * OpenCode remains the source of truth and is never touched here: this removes
  * the derived DSH Sessions, mappings, ACP records, cache entries and plugin
  * state so an uninstalled plugin leaves no hidden OpenCode session shell.
  */
-export async function cleanupAllNativeMirrors({ ctx, env = process.env, logger = console } = {}) {
+export async function cleanupAllNativeMirrors({ ctx, env = process.env, logger = console, agentId = 'opencode' } = {}) {
   // The default uninstall behavior is to remove the plugin-derived mirrors.
   // This escape hatch preserves them when a user only wants to disable the
   // plugin temporarily, because DSH also disposes the plugin on disable.
@@ -201,7 +221,26 @@ export async function cleanupAllNativeMirrors({ ctx, env = process.env, logger =
     }
   }
 
+  const agentRegistrationRemoved = await removePluginAgentRegistration({ agentId, logger })
   await saveSessionMap(new Map(), undefined, env)
-  try { await unlink(join(dshHome(env), 'opencode-native', 'new-sessions.json')) } catch (error) { /* already absent or cleanup locked */ }
-  return { cleared: entries.length, results }
+  try { await unlink(join(dataDir(env), 'new-sessions.json')) } catch (error) { /* already absent or cleanup locked */ }
+  return { cleared: entries.length, results, agentRegistrationRemoved }
+}
+
+/**
+ * Delete the plugin's entire state directory: session map, mirror journal,
+ * import traces, error logs and stray atomic-write temporaries. Call only
+ * after the journal cleanup effect has settled so its final receipt lands
+ * first; tracing after this point is a no-op because the trace flag file is
+ * gone with the directory.
+ */
+export async function removePluginStateDir({ env = process.env, logger = console } = {}) {
+  const dir = dataDir(env)
+  try {
+    await rm(dir, { recursive: true, force: true })
+    return { removed: true }
+  } catch (error) {
+    logger.warn?.(`[opencode-native] state directory removal failed: ${error instanceof Error ? error.message : String(error)}`)
+    return { removed: false, error: error instanceof Error ? error.message : String(error) }
+  }
 }

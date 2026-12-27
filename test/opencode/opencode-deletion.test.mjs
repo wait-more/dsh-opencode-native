@@ -4,10 +4,11 @@ import { mkdtemp, mkdir, writeFile, rm, access } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseSseBlock, streamOpenCodeEvents } from '../../src/opencode/events.js'
-import { confirmOpenCodeDeleted, deleteNativeSession, cleanupAllNativeMirrors, hideAllNativeMirrors } from '../../src/opencode/deletion.js'
+import { confirmOpenCodeDeleted, deleteNativeSession, cleanupAllNativeMirrors, hideAllNativeMirrors, removePluginStateDir } from '../../src/opencode/deletion.js'
+import { clearUninstallMarker, readUninstallMarker, writeUninstallMarker } from '../../src/opencode/unload-marker.js'
 import { createMirrorWorker } from '../../src/opencode/mirror-worker.js'
 import { loadSessionMap, saveSessionMap } from '../../src/opencode/session-map.js'
-import { loadSessionRecords, saveSessionRecords } from '../../src/acp/store.js'
+import { loadConfig, loadSessionRecords, saveConfig, saveSessionRecords } from '../../src/acp/store.js'
 import { classifyBundleUnload, isHostShuttingDown, waitForBundleRemoval } from '../../src/opencode/unload.js'
 
 test('SSE parser reads authoritative session.deleted payload across chunk boundaries', async () => {
@@ -107,6 +108,16 @@ test('uninstall cleanup clears derived DSH mirrors and plugin state without dele
     }
     await mkdir(join(home, 'opencode-native'), { recursive: true })
     await writeFile(join(home, 'opencode-native', 'new-sessions.json'), JSON.stringify({ version: 1, sessions: {} }, null, 2) + '\n')
+    await writeFile(join(home, 'opencode-native', 'import-trace.log'), 'trace line\n')
+    await writeFile(join(home, 'opencode-native', 'sessions.json.123.456.tmp'), 'stale temp\n')
+    await saveConfig({
+      version: 1,
+      agents: [
+        { id: 'opencode', name: 'OpenCode', command: 'opencode', enabled: true },
+        { id: 'other-agent', name: 'Other', command: 'other', enabled: true },
+      ],
+      defaultAgent: 'opencode',
+    })
 
     const removed = []
     const agent = { cancel: async () => {}, whenIdle: async () => {} }
@@ -118,12 +129,22 @@ test('uninstall cleanup clears derived DSH mirrors and plugin state without dele
 
     assert.equal(result.cleared, 2)
     assert.deepEqual(removed, [first, second])
+    assert.equal(result.agentRegistrationRemoved, true)
     assert.equal((await loadSessionMap(undefined, env)).size, 0)
     assert.equal((await loadSessionRecords()).size, 0)
     await assert.rejects(access(join(home, 'sessions', '--C-work--', first)))
     await assert.rejects(access(join(home, 'sessions', '--C-work--', second)))
     await assert.rejects(access(join(home, 'storages', 'session_projcache', 'sessions', `${first}.json`)))
     await assert.rejects(access(join(home, 'opencode-native', 'new-sessions.json')))
+    // The plugin's own agent registration must not survive as a ghost entry.
+    const config = await loadConfig()
+    assert.deepEqual(config.agents.map((entry) => entry.id), ['other-agent'])
+    assert.equal(config.defaultAgent, 'other-agent')
+    // The final step removes the whole state directory: traces, journal and
+    // stray atomic-write temporaries go with it.
+    const stateDir = await removePluginStateDir({ env, logger: { warn() {} } })
+    assert.equal(stateDir.removed, true)
+    await assert.rejects(access(join(home, 'opencode-native')))
     } finally {
       if (previousHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = previousHome
       await rm(dir, { recursive: true, force: true })
@@ -139,6 +160,38 @@ test('uninstall cleanup can preserve mirrors when explicitly requested', async (
     assert.equal(result.skipped, true)
     assert.equal(result.cleared, 0)
     assert.equal((await loadSessionMap(undefined, env)).size, 1)
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('pending-uninstall marker round-trips and clears idempotently', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-marker-'))
+  const env = { ...process.env, DSH_HOME: join(dir, '.dsh') }
+  try {
+    assert.equal(await readUninstallMarker(env), null)
+    const path = await writeUninstallMarker(env)
+    assert.match(path, /opencode-native[\\/]pending-uninstall\.json$/)
+    const marker = await readUninstallMarker(env)
+    assert.equal(marker.package, 'dsh-opencode-native')
+    assert.equal(typeof marker.startedAt, 'number')
+    await clearUninstallMarker(env)
+    assert.equal(await readUninstallMarker(env), null)
+    await clearUninstallMarker(env) // idempotent: absent is fine
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('removePluginStateDir deletes the whole plugin state directory and tolerates absence', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-statedir-'))
+  const env = { ...process.env, DSH_HOME: join(dir, '.dsh') }
+  try {
+    const state = join(dir, '.dsh', 'opencode-native')
+    await mkdir(state, { recursive: true })
+    await writeFile(join(state, 'import-trace.log'), 'x')
+    await writeFile(join(state, 'mirror-journal.json'), '{}')
+    const first = await removePluginStateDir({ env, logger: { warn() {} } })
+    assert.equal(first.removed, true)
+    await assert.rejects(access(state))
+    const second = await removePluginStateDir({ env, logger: { warn() {} } })
+    assert.equal(second.removed, true) // force:true tolerates an absent directory
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 

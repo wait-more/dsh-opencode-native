@@ -41,6 +41,21 @@ test('OpenCode client lists root sessions and preserves newest-first messages', 
   assert.deepEqual(messages.map((m) => m.id), ['new', 'old'])
 })
 
+test('openCodeSessionDeleted treats 404 as deletion and transient failures as alive', async () => {
+  const clientFor = (fetch) => createOpenCodeClient({ url: 'http://127.0.0.1:9', password: 'secret' }, { fetch })
+  const json = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify({ data }) })
+  const gone = clientFor(async () => ({ ok: false, status: 404, text: async () => '{"_tag":"SessionNotFoundError"}' }))
+  assert.equal(await gone.openCodeSessionDeleted('ses_gone'), true)
+  const empty = clientFor(async () => json(null))
+  assert.equal(await empty.openCodeSessionDeleted('ses_empty'), true)
+  const live = clientFor(async () => json({ id: 'ses_live', title: 'Live' }))
+  assert.equal(await live.openCodeSessionDeleted('ses_live'), false)
+  const serverError = clientFor(async () => ({ ok: false, status: 500, text: async () => '' }))
+  assert.equal(await serverError.openCodeSessionDeleted('ses_live'), false)
+  const unreachable = clientFor(async () => { throw new Error('ECONNREFUSED') })
+  assert.equal(await unreachable.openCodeSessionDeleted('ses_live'), false)
+})
+
 test('mapping ids are deterministic, persistent and normalized', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'oc-native-map-'))
   const file = join(dir, 'sessions.json')

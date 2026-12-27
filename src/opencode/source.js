@@ -80,6 +80,20 @@ export function createOpenCodeClient(service, options = {}) {
     return body && body.data && body.data.id ? body.data : null
   }
 
+  /**
+   * True when OpenCode no longer knows this session: a 404 (or an empty 200
+   * body) is deletion evidence; transient failures (network, 5xx) are not and
+   * return false so callers keep their retry/backoff semantics.
+   */
+  async function openCodeSessionDeleted(id, { signal } = {}) {
+    try {
+      const session = await getSession(id, signal)
+      return !session
+    } catch (error) {
+      return Boolean(error instanceof OpenCodeHttpError && error.status === 404)
+    }
+  }
+
   async function getRecentMessages(id, { limit = 200, signal } = {}) {
     const body = await getJson(`/api/session/${encodeURIComponent(id)}/message?limit=${encodeURIComponent(String(limit))}`, signal)
     // OpenCode returns newest-first; callers receive the same order explicitly.
@@ -211,7 +225,7 @@ export function createOpenCodeClient(service, options = {}) {
   }
 
   return {
-    service: { ...service }, listSessions, listRootSessions, getSession, getRecentMessages, fetchAllMessages, createSession, deleteSession, setSessionModel, getModels,
+    service: { ...service }, listSessions, listRootSessions, getSession, openCodeSessionDeleted, getRecentMessages, fetchAllMessages, createSession, deleteSession, setSessionModel, getModels,
     listForms, listSessionForms, replyForm, cancelForm,
     listShellJobs, listShells, getShell, getShellOutput, cancelShell,
   }

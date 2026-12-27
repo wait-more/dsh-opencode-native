@@ -26,14 +26,15 @@
  */
 
 import { createAcpManager } from './acp/manager.js';
-import { bootstrapOpenCodeNative, ensureOpenCodeAgent, republishActiveSessions, OPEN_CODE_PROVIDER } from './opencode/bootstrap.js';
+import { bootstrapOpenCodeNative, ensureOpenCodeAgent, republishActiveSessions, OPEN_CODE_PROVIDER, OPEN_CODE_AGENT_ID } from './opencode/bootstrap.js';
 import { readOpenCodeService, createOpenCodeClient } from './opencode/source.js';
 import { createMirrorWorker, republishNativeRow } from './opencode/mirror-worker.js';
 import { createCatalogCleanup } from './opencode/catalog-cleanup.js';
 import { loadSessionMap, saveSessionMap } from './opencode/session-map.js';
 import { setNewSessionIntent } from './opencode/new-session.js';
-import { cleanupAllNativeMirrors, hideAllNativeMirrors } from './opencode/deletion.js';
+import { cleanupAllNativeMirrors, deleteNativeSession, hideAllNativeMirrors, removePluginStateDir } from './opencode/deletion.js';
 import { classifyBundleUnload, isHostShuttingDown, waitForBundleRemoval } from './opencode/unload.js';
+import { clearUninstallMarker, readUninstallMarker, writeUninstallMarker } from './opencode/unload-marker.js';
 import { discoverLazyOpenCodeSessions, createImportQueue, dueImportRetries } from './opencode/lazy-import.js';
 import { withSessionMapLock } from './opencode/map-lock.js';
 import { resolveImportConcurrency } from './opencode/concurrency.js';
@@ -260,6 +261,15 @@ export function apply(ctx) {
     republish: (dshSessionId) => republishNativeRow(ctx, dshSessionId, ctx.logger ?? console),
   });
   void catalogCleanup.sweep().catch(() => { /* best effort */ });
+  // A previous dispose could not confirm whether this bundle was being
+  // removed (DSH disposes a removed bundle before pnpm deletes the package).
+  // The bundle is installed and loading now, so any pending-uninstall intent
+  // is void; mirror data stays reusable and the marker is dropped.
+  void readUninstallMarker(process.env).then((marker) => {
+    if (marker === null) return undefined;
+    traceImport(process.env, 'plugin.unload.marker.stale', { startedAt: typeof marker.startedAt === 'number' ? marker.startedAt : null });
+    return clearUninstallMarker(process.env);
+  }).catch(() => { /* diagnostics must never break startup */ });
   let importQueue = null;
   let unloading = false;
   let initPromise = Promise.resolve(null);
@@ -380,6 +390,24 @@ export function apply(ctx) {
               if (pending && typeof pending.catch === 'function') pending.catch(() => { /* next interval retries */ })
             } catch { /* best effort */ }
           } else {
+            // Terminal state: the import did not reach 'active'. When OpenCode
+            // no longer has the session (deleted after the mapping was created
+            // — e.g. an empty probe session removed before its first import
+            // completed), no retry can ever succeed: clean up any native
+            // remnants and drop the mapping instead of failing forever. An
+            // existing but empty session stays retry-eligible: it may gain
+            // messages later.
+            if (await client.openCodeSessionDeleted(id, { signal })) {
+              const cleanupLogger = ctx.logger ?? console
+              try {
+                await deleteNativeSession(ctx, mapping, { env: process.env, logger: cleanupLogger })
+              } catch (cleanupError) {
+                cleanupLogger.warn?.(`[opencode-native] deleted-session cleanup ${id}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`)
+              }
+              map.delete(id)
+              await saveSessionMap(map, undefined, process.env)
+              return
+            }
             const failures = (Number(mapping.importFailures) || 0) + 1
             mapping.importFailures = failures
             mapping.nextImportAt = now + Math.min(300000, 30000 * (2 ** Math.min(3, failures - 1)))
@@ -934,25 +962,45 @@ export function apply(ctx) {
         const kind = await classifyBundleUnload(pluginManager, packageName);
         traceImport(env, 'plugin.unload.kind', { kind });
         if (kind === 'uninstall') {
+          traceImport(env, 'plugin.unload.cleanup.start', { via: 'confirmed' });
           await withSessionMapLock(async () => {
-            const cleanup = () => cleanupAllNativeMirrors({ ctx: cleanupCtx, env, logger });
+            const cleanup = () => cleanupAllNativeMirrors({ ctx: cleanupCtx, env, logger, agentId: OPEN_CODE_AGENT_ID });
             if (mirrorWorker?.runCleanupEffect) await mirrorWorker.runCleanupEffect(cleanup);
             else await cleanup();
           });
+          traceImport(env, 'plugin.unload.cleanup.done', { via: 'confirmed' });
+          // Last step: the whole state directory goes with the uninstall.
+          await removePluginStateDir({ env, logger });
         } else if (kind === 'temporary-disable' || kind === 'maybe-uninstall') {
           // Temporary disable: archive/hide mirrors without deleting native
           // logs, mappings, ACP records or OpenCode source sessions.
           await withSessionMapLock(() => hideAllNativeMirrors({ ctx: cleanupCtx, env, logger }));
           if (kind === 'maybe-uninstall' && pluginManager) {
             // removeBundle disposes the plugin before pnpm removes the package.
-            // Confirm the package really disappears before clearing hidden data.
+            // Record the intent persistently (it survives a host exit), then
+            // confirm the package really disappears before clearing hidden data.
+            try { await writeUninstallMarker(env); } catch { /* best effort */ }
+            traceImport(env, 'plugin.unload.deferred.wait-start', {});
             void (async () => {
-              if (await waitForBundleRemoval(pluginManager, packageName)) {
-                await withSessionMapLock(async () => {
-                  const cleanup = () => cleanupAllNativeMirrors({ ctx: cleanupCtx, env, logger });
-                  if (mirrorWorker?.runCleanupEffect) await mirrorWorker.runCleanupEffect(cleanup);
-                  else await cleanup();
-                });
+              try {
+                if (await waitForBundleRemoval(pluginManager, packageName)) {
+                  traceImport(env, 'plugin.unload.cleanup.start', { via: 'deferred' });
+                  await withSessionMapLock(async () => {
+                    const cleanup = () => cleanupAllNativeMirrors({ ctx: cleanupCtx, env, logger, agentId: OPEN_CODE_AGENT_ID });
+                    if (mirrorWorker?.runCleanupEffect) await mirrorWorker.runCleanupEffect(cleanup);
+                    else await cleanup();
+                  });
+                  await clearUninstallMarker(env);
+                  traceImport(env, 'plugin.unload.cleanup.done', { via: 'deferred' });
+                  await removePluginStateDir({ env, logger });
+                } else {
+                  // The package outlived the wait window: this was a disable.
+                  await clearUninstallMarker(env);
+                  traceImport(env, 'plugin.unload.deferred.disable-confirmed', {});
+                }
+              } catch (error) {
+                traceImport(env, 'plugin.unload.cleanup.failed', { error: error instanceof Error ? error.message : String(error) });
+                logger.warn?.(`[opencode-native] deferred uninstall cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
               }
             })().catch((error) => {
               logger.warn?.(`[opencode-native] deferred uninstall cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
