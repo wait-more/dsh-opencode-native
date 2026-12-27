@@ -192,9 +192,9 @@ await test('dispatch starts a parent-delivered activation', async () => {
   const spec = records.activations.at(-1);
   assert.equal(spec.delivery, 'parent');
   assert.equal(spec.provider, `acp:${globalThis.agentId}`);
-  assert.equal(spec.request.parent.id, 'live-session');
-  assert.equal(spec.request.prompt[0].type, 'text');
-  assert.equal(spec.request.prompt[0].text, 'hello from composer');
+  assert.equal(spec.parent.id, 'live-session');
+  assert.equal(spec.prompt[0].type, 'text');
+  assert.equal(spec.prompt[0].text, 'hello from composer');
 });
 
 await test('dispatch rejects an absent session and an empty task', async () => {

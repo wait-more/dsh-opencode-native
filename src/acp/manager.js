@@ -338,7 +338,7 @@ export function createAcpManager(ctx, settings = {}) {
       capabilities: {
         agentOptions: false,
         agentPreset: false,
-        outputSchema: false,
+        // DSH's SubagentCapabilities no longer carries outputSchema.
         depthLimit: false,
       },
       inheritsParentContext: false,
@@ -498,14 +498,15 @@ export function createAcpManager(ctx, settings = {}) {
           const task = text(args.task).trim();
           if (task.length === 0) throw new Error('acp_delegate requires a non-empty task');
           const cwd = text(args.cwd).trim();
+          // SubagentActivationSpec is flat: prompt/parent/cwd are siblings of
+          // provider/label/signal/delivery, and the service reads spec.parent
+          // directly when admitting the activation.
           const activation = await ctx.subagents.startActivation({
             provider: providerName(agent),
             label: `${agent.name} (ACP)`,
-            request: {
-              prompt: [{ type: 'text', text: task }],
-              parent: exec.agent,
-              ...(cwd.length === 0 ? {} : { cwd }),
-            },
+            prompt: [{ type: 'text', text: task }],
+            parent: exec.agent,
+            ...(cwd.length === 0 ? {} : { cwd }),
             signal: exec.signal,
             delivery: 'parent',
           });
@@ -1089,7 +1090,8 @@ export function createAcpManager(ctx, settings = {}) {
     const activation = await ctx.subagents.startActivation({
       provider: providerName(agent),
       label: `${agent.name} (ACP)`,
-      request: { prompt: [{ type: 'text', text: prompt }], parent: live },
+      prompt: [{ type: 'text', text: prompt }],
+      parent: live,
       signal: controller.signal,
       delivery: 'parent',
     });
