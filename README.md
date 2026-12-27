@@ -41,21 +41,21 @@ git+https://github.com/wait-more/dsh-opencode-native.git
 ### 环境要求
 
 - **OpenCode 2.6.x**：镜像事件流基于 EventV2，交互提问基于 Form API（已在 2.6.7 验证）；不支持 GlobalEvent v1。
-- **DeepSeek Harness 0.3.0-rc.5**（`engines.dsh: ^0.3.0-rc.5`）。
+- **DeepSeek Harness 0.3.0-rc.5 或 0.4.x**（`engines.dsh: >=0.3.0-rc.5 <0.5.0-0`，已在 0.4.0-rc.1 验证）。
 - **Node.js ≥ 22**。
 
 ## 临时禁用与卸载
 
 > **卸载提醒**
 >
-> 卸载本插件会清理 DSH 中由插件生成的全部 OpenCode 镜像会话，以及相关的记录与缓存；这些会话将不再显示在 DSH 中。
+> 卸载本插件会清理 DSH 中由插件生成的全部 OpenCode 镜像会话，以及相关的记录、缓存、插件自己的智能体注册与整个插件状态目录；这些会话将不再显示在 DSH 中。
 >
 > 此操作**不会删除 OpenCode 中原有的会话或消息**，你仍可在 OpenCode 中继续使用这些会话。
 >
 > 如果只是暂时不用，建议先使用“停用”，不要卸载。
 
 - **临时禁用插件**：不会删除 DSH 原生日志、映射或 ACP 记录。插件会取消并释放活跃的 DSH Agent/Session，只归档并隐藏**之前未归档**的对应 DSH 会话；用户原本已归档的会话不会被标记为插件隐藏，也不会在重新启用时被取消归档。重新启用后仅恢复由插件临时隐藏的会话。
-- **卸载插件**：会清空所有由本插件派生的 DSH 原生镜像会话、映射、工作区归档成员、projection cache、ACP 续接记录和新建草稿状态，避免卸载后仍残留 OpenCode 会话行。
+- **卸载插件**：会清空所有由本插件派生的 DSH 原生镜像会话、映射、工作区归档成员、projection cache、ACP 续接记录和新建草稿状态，从共享 ACP 配置移除插件自己的 `opencode` 智能体注册（悬空 `defaultAgent` 自动回退），并整体删除 `$DSH_HOME/opencode-native` 状态目录（映射、journal、trace、错误日志、临时文件），卸载后不留任何残留；持久化 `pending-uninstall` 标记使被宿主退出打断的清理仍可追查。
 - 两种操作都**不会删除 OpenCode 原始会话**；OpenCode 仍是唯一源数据。
 - 如果只是临时禁用、但又希望保留显示和映射（不归档隐藏），可在启动 DSH 前设置 `DSH_OPENCODE_NATIVE_KEEP_MIRRORS=1`。
 

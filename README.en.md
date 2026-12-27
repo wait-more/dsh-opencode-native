@@ -41,21 +41,21 @@ git+https://github.com/wait-more/dsh-opencode-native.git
 ### Requirements
 
 - **OpenCode 2.6.x**: mirroring relies on the EventV2 event stream and the Form API for questions (verified against 2.6.7); GlobalEvent v1 is not supported.
-- **DeepSeek Harness 0.3.0-rc.5** (`engines.dsh: ^0.3.0-rc.5`).
+- **DeepSeek Harness 0.3.0-rc.5 or 0.4.x** (`engines.dsh: >=0.3.0-rc.5 <0.5.0-0`, verified against 0.4.0-rc.1).
 - **Node.js ≥ 22**.
 
 ## Temporary disable and uninstall
 
 > **Uninstall notice**
 >
-> Uninstalling this plugin removes all OpenCode session mirrors and related records and cache entries created by the plugin in DSH. Those sessions will no longer appear in DSH.
+> Uninstalling this plugin removes all OpenCode session mirrors and related records, cache entries, the plugin's own agent registration, and the entire plugin state directory created by the plugin in DSH. Those sessions will no longer appear in DSH.
 >
 > This **does not delete the original sessions or messages in OpenCode**; you can continue using them in OpenCode.
 >
 > If you only need to pause the integration, disable the plugin instead of uninstalling it.
 
 - **Temporarily disable the plugin:** native DSH logs, mappings and ACP records are kept. The plugin releases live DSH Agents/Sessions and archives/hides only mapped DSH sessions that were **not already archived by the user**. Sessions the user had archived are never marked as plugin-hidden and stay archived on re-enable; only sessions hidden by the temporary disable are restored.
-- **Uninstall the plugin:** all plugin-derived DSH native mirror sessions, mappings, workspace/archive membership, projection cache entries, ACP resume records and new-draft intent state are removed, so no OpenCode session rows remain in DSH.
+- **Uninstall the plugin:** all plugin-derived DSH native mirror sessions, mappings, workspace/archive membership, projection cache entries, ACP resume records and new-draft intent state are removed; the plugin's own `opencode` agent registration is withdrawn from the shared ACP config (a dangling `defaultAgent` falls back automatically), and the whole `$DSH_HOME/opencode-native` state directory (map, journal, traces, error logs, temp files) is deleted, so nothing is left behind. A `pending-uninstall` marker is persisted so a cleanup interrupted by host exit stays diagnosable.
 - Neither operation deletes the original OpenCode sessions; OpenCode remains the source of truth.
 - To temporarily disable the plugin while keeping the mirrored rows visible and mapped, start DSH with `DSH_OPENCODE_NATIVE_KEEP_MIRRORS=1`.
 

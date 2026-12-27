@@ -1,5 +1,20 @@
 # 更新日志
 
+## 0.4.1 - 2026-12-27
+
+### 兼容性
+
+- **适配 DSH 0.4.x**：`engines.dsh` 放宽为 `>=0.3.0-rc.5 <0.5.0-0`，已在 0.4.0-rc.1 验证加载。`subagents.startActivation` 改按 0.4 实现传扁平 spec——旧的嵌套 `request:{...}` 形式会让 `spec.parent` 为 undefined 并抛 TypeError，`acp_delegate` 因此在 0.3.x 与 0.4.x 上均不可用；同时移除已从 `SubagentCapabilities` 删除的 `outputSchema`。已对照 `@deepseek-ai/dsh-subagent` 0.3.0-rc.5 源码逐项核实：激活 API 在 0.3/0.4 一致，改动对旧版同样兼容。
+
+### 修复
+
+- **已删除会话导入自愈**：非 active 的导入结果先向 OpenCode 复核，会话确已不存在（404 或空响应）即直接移除映射，不再无限重试；修复每 4 分钟重复导入、并阻塞子会话导入的僵尸会话。瞬时错误（网络/5xx）仍按原退避重试，不会误删。
+- **卸载完整清理**：卸载时从共享 ACP 配置移除插件自己的 `opencode` 智能体注册（悬空 `defaultAgent` 自动回退，不留幽灵条目），整体删除 `$DSH_HOME/opencode-native` 状态目录（映射、journal、trace、错误日志、临时文件），并持久化 `pending-uninstall` 标记，使被宿主退出打断的清理仍可追查。停用仍只隐藏镜像；只有确认包被移除才删除数据。
+
+### 测试
+
+- 新增已删除会话导入终态、卸载清理范围与标记生命周期测试，默认 `npm test` 共 179 项。
+
 ## 0.4.0 - 2026-12-25
 
 ### 兼容性
