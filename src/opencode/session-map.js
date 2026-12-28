@@ -61,6 +61,9 @@ export function normalizeMapping(value) {
   // OpenCode<->DSH model projection sync in the mirror worker; absent on
   // legacy mappings, which seed from the projection's current selection.
   const mirrorModel = typeof value.mirrorModel === 'string' ? value.mirrorModel.slice(0, 300) : ''
+  // Reasoning effort (OpenCode variant) both sides last agreed on; absent or
+  // empty means no effort agreement. Legacy mappings lack the field.
+  const mirrorEffort = typeof value.mirrorEffort === 'string' ? value.mirrorEffort.slice(0, 80) : ''
   const importFailures = Number.isInteger(value.importFailures) && value.importFailures > 0 ? Math.min(value.importFailures, 1_000_000) : 0
   const retryAt = value.nextImportAt
   const nextImportAt = (typeof retryAt === 'number' || typeof retryAt === 'string') && retryAt !== '' && Number.isFinite(Number(retryAt)) && Number(retryAt) >= 0 ? Number(retryAt) : 0
@@ -90,6 +93,7 @@ export function normalizeMapping(value) {
     ...(mirrorBackgroundJobs.length > 0 ? { mirrorBackgroundJobs } : {}),
     ...(mirrorHidden ? { mirrorHidden: true } : {}),
     ...(mirrorModel ? { mirrorModel } : {}),
+    ...(mirrorEffort ? { mirrorEffort } : {}),
     ...(importFailures > 0 ? { importFailures } : {}),
     ...(nextImportAt > 0 ? { nextImportAt } : {}),
     ...(retryPriority > 0 ? { importPriority: retryPriority } : {}),

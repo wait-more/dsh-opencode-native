@@ -10,6 +10,7 @@ import {
   latestOpenCodeModelFromMessages,
 } from '../../src/opencode/mirror-worker.js'
 import { loadSessionMap, saveSessionMap } from '../../src/opencode/session-map.js'
+import { seedVariantCatalog } from '../../src/opencode/model-variants.js'
 
 // --- pure converters: OpenCode model reference <-> DSH projection value ---
 
@@ -62,8 +63,9 @@ test('latestOpenCodeModelFromMessages prefers model-switched records and settled
 
 const OC = 'ses_ms'
 const DSH = 'dsh-ms'
+const EFFORT_MODELS = [{ providerID: 'opencode', id: 'mimo', variants: [{ id: 'low' }, { id: 'high' }] }]
 
-async function withWorker(t, { mappingExtra = {}, onModelEvent = null, recent = null } = {}) {
+async function withWorker(t, { mappingExtra = {}, onModelEvent = null, recent = null, clientExtra = {} } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'oc-native-model-sync-'))
   const env = { ...process.env, DSH_HOME: dir }
   const modelAppends = []
@@ -98,6 +100,7 @@ async function withWorker(t, { mappingExtra = {}, onModelEvent = null, recent = 
   const client = {
     async getRecentMessages() { return messages },
     async setSessionModel(id, model) { pushes.push({ id, model }) },
+    ...clientExtra,
   }
   const queue = []
   let notify = null
@@ -281,4 +284,168 @@ test('stop() unregisters the session/event listener', async (t) => {
   assert.equal(typeof h.getListener(), 'function')
   await h.worker.stopAndWait()
   assert.equal(h.getListener(), null, 'listener removed on stop')
+})
+
+// --- Phase 3: reasoning effort (OpenCode variant) rides the same sync paths ---
+
+test('a catalog-declared OpenCode variant projects as reasoningEffort', async (t) => {
+  const h = await withWorker(t)
+  await seedVariantCatalog(EFFORT_MODELS, { env: h.env, persist: false })
+  h.push({
+    type: 'session.model.selected',
+    sessionID: OC,
+    payload: { type: 'session.model.selected', data: { sessionID: OC, model: { id: 'mimo', providerID: 'opencode', variant: 'high' }, previous: { id: 'mimo', providerID: 'opencode' } } },
+  })
+  const persisted = await waitFor(async () => (await loadSessionMap(undefined, h.env)).get(OC)?.mirrorModel)
+  assert.equal(persisted, 'opencode/mimo')
+  assert.deepEqual(h.modelAppends, [{ type: 'model/selection', data: { provider: 'acp-opencode', model: 'opencode/mimo', reasoningEffort: 'high' } }])
+  const mapping = (await loadSessionMap(undefined, h.env)).get(OC)
+  assert.equal(mapping.mirrorEffort, 'high', 'the effort agreement persists with the model')
+})
+
+test('an undeclared variant is not projected into the selection', async (t) => {
+  const h = await withWorker(t)
+  await seedVariantCatalog(EFFORT_MODELS, { env: h.env, persist: false })
+  h.push({
+    type: 'session.model.selected',
+    sessionID: OC,
+    payload: { type: 'session.model.selected', data: { sessionID: OC, model: { id: 'mimo', providerID: 'opencode', variant: 'bogus' } } },
+  })
+  const persisted = await waitFor(async () => (await loadSessionMap(undefined, h.env)).get(OC)?.mirrorModel)
+  assert.equal(persisted, 'opencode/mimo')
+  assert.deepEqual(h.modelAppends, [{ type: 'model/selection', data: { provider: 'acp-opencode', model: 'opencode/mimo' } }], 'no reasoningEffort for an undeclared variant')
+  const mapping = (await loadSessionMap(undefined, h.env)).get(OC)
+  assert.equal(mapping.mirrorEffort, undefined)
+})
+
+test('a variant change re-syncs the projection even when the model matches', async (t) => {
+  const h = await withWorker(t, { mappingExtra: { mirrorModel: 'opencode/mimo', mirrorEffort: 'high' } })
+  await seedVariantCatalog(EFFORT_MODELS, { env: h.env, persist: false })
+  h.push({
+    type: 'session.model.selected',
+    sessionID: OC,
+    payload: { type: 'session.model.selected', data: { sessionID: OC, model: { id: 'mimo', providerID: 'opencode', variant: 'low' } } },
+  })
+  await waitFor(() => (h.modelAppends.length > 0 ? h.modelAppends[0] : null))
+  assert.deepEqual(h.modelAppends, [{ type: 'model/selection', data: { provider: 'acp-opencode', model: 'opencode/mimo', reasoningEffort: 'low' } }])
+  const agreed = await waitFor(async () => {
+    const mapping = (await loadSessionMap(undefined, h.env)).get(OC)
+    return mapping?.mirrorEffort === 'low' ? mapping : null
+  })
+  assert.equal(agreed.mirrorEffort, 'low')
+})
+
+test('the same variant as the recorded agreement appends nothing', async (t) => {
+  const h = await withWorker(t, { mappingExtra: { mirrorModel: 'opencode/mimo', mirrorEffort: 'high' } })
+  await seedVariantCatalog(EFFORT_MODELS, { env: h.env, persist: false })
+  h.push({
+    type: 'session.model.selected',
+    sessionID: OC,
+    payload: { type: 'session.model.selected', data: { sessionID: OC, model: { id: 'mimo', providerID: 'opencode', variant: 'high' } } },
+  })
+  await new Promise((r) => setTimeout(r, 150))
+  assert.equal(h.modelAppends.length, 0, 'agreement already recorded; nothing to project')
+})
+
+test('a DSH selection effort is pushed to OpenCode as the model variant', async (t) => {
+  const h = await withWorker(t, { mappingExtra: { mirrorModel: 'opencode/other' } })
+  await seedVariantCatalog(EFFORT_MODELS, { env: h.env, persist: false })
+  h.getListener()({ id: DSH }, { type: 'model/selection', data: { provider: 'acp-opencode', model: 'opencode/mimo', reasoningEffort: 'high' } })
+  const pushed = await waitFor(() => (h.pushes.length > 0 ? h.pushes[0] : null))
+  assert.deepEqual(pushed, { id: OC, model: { providerID: 'opencode', id: 'mimo', variant: 'high' } })
+  const agreed = await waitFor(async () => (await loadSessionMap(undefined, h.env)).get(OC)?.mirrorEffort)
+  assert.equal(agreed, 'high')
+})
+
+test('an effort change on the same model is not suppressed by a same-model echo', async (t) => {
+  const h = await withWorker(t, { onModelEvent: true })
+  await seedVariantCatalog(EFFORT_MODELS, { env: h.env, persist: false })
+  // OC-side switch to high: the mirror's own projection write echoes back and
+  // is suppressed (same model AND same effort).
+  h.push({
+    type: 'session.model.selected',
+    sessionID: OC,
+    payload: { type: 'session.model.selected', data: { sessionID: OC, model: { id: 'mimo', providerID: 'opencode', variant: 'high' } } },
+  })
+  const agreed = await waitFor(async () => (await loadSessionMap(undefined, h.env)).get(OC)?.mirrorEffort)
+  assert.equal(agreed, 'high')
+  assert.equal(h.pushes.length, 0, 'the mirror echo was suppressed')
+  // A user effort change to low on the same model must NOT be suppressed.
+  h.getListener()({ id: DSH }, { type: 'model/selection', data: { provider: 'acp-opencode', model: 'opencode/mimo', reasoningEffort: 'low' } })
+  const pushed = await waitFor(() => (h.pushes.length > 0 ? h.pushes[0] : null))
+  assert.deepEqual(pushed, { id: OC, model: { providerID: 'opencode', id: 'mimo', variant: 'low' } })
+})
+
+test('dshSelectionToOpenCodeModel carries only catalog-declared efforts', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-model-effort-'))
+  const env = { DSH_HOME: dir }
+  t.after(async () => { await rm(dir, { recursive: true, force: true }) })
+  await seedVariantCatalog(EFFORT_MODELS, { env, persist: false })
+  assert.deepEqual(
+    dshSelectionToOpenCodeModel({ provider: 'acp-opencode', model: 'opencode/mimo', reasoningEffort: 'high' }, env),
+    { providerID: 'opencode', id: 'mimo', variant: 'high' },
+  )
+  assert.deepEqual(
+    dshSelectionToOpenCodeModel({ provider: 'acp-opencode', model: 'opencode/mimo', reasoningEffort: 'bogus' }, env),
+    { providerID: 'opencode', id: 'mimo' },
+    'an undeclared effort never reaches OpenCode',
+  )
+  assert.deepEqual(
+    dshSelectionToOpenCodeModel({ provider: 'acp-opencode', model: 'opencode/mimo' }, env),
+    { providerID: 'opencode', id: 'mimo' },
+  )
+})
+
+test('mirrorEffort round-trips through the persisted session map', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-map-effort-'))
+  const env = { DSH_HOME: dir }
+  t.after(async () => { await rm(dir, { recursive: true, force: true }) })
+  await saveSessionMap(new Map([[OC, {
+    openCodeSessionId: OC,
+    dshSessionId: DSH,
+    agentId: 'opencode',
+    status: 'active',
+    mirrorModel: 'opencode/mimo',
+    mirrorEffort: 'high',
+  }]]), undefined, env)
+  const loaded = (await loadSessionMap(undefined, env)).get(OC)
+  assert.equal(loaded.mirrorEffort, 'high')
+  await saveSessionMap(new Map([[OC, { openCodeSessionId: OC, dshSessionId: DSH, status: 'active', mirrorEffort: '' }]]), undefined, env)
+  const cleared = (await loadSessionMap(undefined, env)).get(OC)
+  assert.equal(cleared.mirrorEffort, undefined, 'an empty effort is dropped')
+})
+
+test('reconcile backfills the effort projection for an already-imported session', async (t) => {
+  const h = await withWorker(t, {
+    mappingExtra: { mirrorModel: 'opencode/mimo' },
+    clientExtra: {
+      async getSession(id) { return { id, model: { id: 'mimo', providerID: 'opencode', variant: 'high' } } },
+      async getModels() { return EFFORT_MODELS },
+    },
+  })
+  assert.equal(h.modelAppends.length, 0, 'the startup reconcile had no catalog to validate against')
+  // A catalog hint re-seeds the variant catalog, which requests an early
+  // reconcile; the backfill then converges the stale projection.
+  h.push({ type: 'model.updated' })
+  const persisted = await waitFor(async () => (await loadSessionMap(undefined, h.env)).get(OC)?.mirrorEffort)
+  assert.equal(persisted, 'high', 'the reconcile backfill converged the effort')
+  assert.deepEqual(h.modelAppends, [{
+    type: 'model/selection',
+    data: { provider: 'acp-opencode', model: 'opencode/mimo', reasoningEffort: 'high' },
+  }])
+})
+
+test('reconcile backfill never forwards an undeclared variant', async (t) => {
+  const h = await withWorker(t, {
+    mappingExtra: { mirrorModel: 'opencode/mimo' },
+    clientExtra: {
+      async getSession(id) { return { id, model: { id: 'mimo', providerID: 'opencode', variant: 'bogus' } } },
+      async getModels() { return EFFORT_MODELS },
+    },
+  })
+  h.push({ type: 'model.updated' })
+  await new Promise((r) => setTimeout(r, 150))
+  assert.equal(h.modelAppends.length, 0, 'an undeclared variant never reaches the projection')
+  const mapping = (await loadSessionMap(undefined, h.env)).get(OC)
+  assert.equal(mapping.mirrorEffort ?? null, null, 'the effort agreement stays unset')
 })

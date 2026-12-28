@@ -24,6 +24,7 @@ import { notifyAcpTurnStarted, notifyAcpTurnSettled } from '../mirror-events.js'
 import { runOpenCodeOriginalTurn } from '../opencode/execution.js';
 import { traceImport } from '../opencode/trace.js';
 import { bindNewOpenCodeSession } from '../opencode/new-session.js';
+import { reasoningForModel } from '../opencode/model-variants.js';
 
 const CONTEXT_WINDOW = 200_000;
 const DEFAULT_MODEL = 'default';
@@ -770,7 +771,7 @@ class AcpChatConnection {
     this.reserved = Math.max(0, this.reserved - 1);
   }
 
-  async run(promptText, model, signal, sink) {
+  async run(promptText, model, signal, sink, reasoningEffort = null) {
     this.unreserve();
     const previous = this.lock;
     let release;
@@ -809,6 +810,7 @@ class AcpChatConnection {
             ocSessionId,
             promptText,
             model: requested,
+            reasoningEffort,
             signal,
             sink: this.sink,
           });
@@ -891,6 +893,7 @@ class AcpChatConnection {
 export function createAcpChatProvider({
   ctx,
   logger = console,
+  env = process.env,
   readAgents,
   readSessionOptions,
   onModels,
@@ -1380,7 +1383,7 @@ export function createAcpChatProvider({
     void (async () => {
       try {
         traceImport(process.env, 'chat.run.begin', { sessionId });
-        const { outcome, note } = await connection.run(plan.text, options.model, options.signal, sink);
+        const { outcome, note } = await connection.run(plan.text, options.model, options.signal, sink, text(options.reasoningEffort) || null);
         traceImport(process.env, 'chat.run.resolved', { sessionId, stopReason: outcome?.stopReason });
         if (outcome.cancelled === true || outcome.stopReason === 'cancelled' || options.signal?.aborted) {
           finish(abortedFinish(), note ?? null);
@@ -1455,12 +1458,26 @@ export function createAcpChatProvider({
     },
     async resolveModel(provider, model) {
       const found = modelsForProvider(provider).find((entry) => entry.id === model);
-      return {
+      const resolved = {
         provider,
         id: model,
         name: found?.name || model,
         context: { contextWindow: CONTEXT_WINDOW },
       };
+      // OpenCode models declare their variant list (reasoning-effort levels)
+      // so the DSH picker offers an effort selector. Only models whose
+      // catalog positively declares variants get the field; the shared cache
+      // keeps declarations stable across restarts and OpenCode outages.
+      // defaultEffort is deliberately not declared: DSH must never auto-apply
+      // a default effort over what the OpenCode session actually runs.
+      const agent = agentForProvider(provider);
+      if (agent !== null && agent.id === 'opencode') {
+        try {
+          const reasoning = await reasoningForModel(model, { env, logger });
+          if (reasoning !== null) resolved.reasoning = reasoning;
+        } catch { /* effort metadata is additive; never fail model resolution */ }
+      }
+      return resolved;
     },
     async prepareCall(provider, model) {
       const resolved = await adapter.resolveModel(provider, model);

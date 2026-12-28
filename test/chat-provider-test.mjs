@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createAcpChatProvider } from '../src/acp/chat-provider.js';
 import { createLocalSubprocess } from './local-subprocess.js';
+import { seedVariantCatalog } from '../src/opencode/model-variants.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const mock = join(here, 'mock-agent.js');
@@ -151,7 +152,7 @@ function readLog(path) {
 }
 
 /** Isolated provider + LLM registry + record store for lifecycle tests. */
-function createRig({ env = {}, cap = 5, records = new Map(), agentId = 'mock', bindOpenCodeSession } = {}) {
+function createRig({ env = {}, cap = 5, records = new Map(), agentId = 'mock', bindOpenCodeSession, providerEnv = process.env } = {}) {
   const rigEvents = [];
   const rigLlm = {
     registered: null,
@@ -190,9 +191,11 @@ function createRig({ env = {}, cap = 5, records = new Map(), agentId = 'mock', b
     },
   };
   const rig = { clock: 1_000, cap, records, events: rigEvents, agents: rigAgents };
+  rig.llm = rigLlm;
   rig.provider = createAcpChatProvider({
     ctx: rigCtx,
     logger: rigCtx.logger,
+    env: providerEnv,
     readAgents: () => rigAgents,
     readSessionOptions: () => null,
     onModels: () => {},
@@ -531,6 +534,34 @@ await test('deleting the Harness session closes the agent-side session once', as
     assert.ok(!rig.records.has('s'));
   } finally {
     await rig.provider.dispose();
+  }
+});
+
+await test('resolveModel declares catalog-declared OpenCode variant efforts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'acp-efforts-test-'));
+  try {
+    const providerEnv = { DSH_HOME: dir };
+    await seedVariantCatalog(
+      [
+        { providerID: 'opencode', id: 'mimo', variants: [{ id: 'low' }, { id: 'high' }] },
+        { providerID: 'opencode', id: 'plain' },
+      ],
+      { env: providerEnv, persist: false },
+    );
+    const rig = createRig({ cap: 0, agentId: 'opencode', providerEnv });
+    try {
+      const adapter = rig.llm.registered.adapter;
+      const resolved = await adapter.resolveModel('acp-opencode', 'opencode/mimo');
+      assert.deepEqual(resolved.reasoning, { efforts: [{ id: 'low', name: 'low' }, { id: 'high', name: 'high' }] });
+      const plain = await adapter.resolveModel('acp-opencode', 'opencode/plain');
+      assert.equal(plain.reasoning, undefined, 'models without variants declare no efforts');
+      const unknown = await adapter.resolveModel('acp-opencode', 'opencode/nope');
+      assert.equal(unknown.reasoning, undefined);
+    } finally {
+      await rig.provider.dispose();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

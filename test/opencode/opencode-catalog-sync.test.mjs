@@ -40,6 +40,21 @@ test('catalogFingerprint is order-stable and sensitive to picker-relevant fields
   assert.equal(catalogFingerprint([null, { id: '' }, { providerID: 'p' }]), '', 'entries without an id are skipped')
 })
 
+test('variant ids drive the effort selector and change the fingerprint', () => {
+  const withVariants = modelsA.map((m, i) => (i === 1 ? { ...m, variants: [{ id: 'high', settings: { reasoning: { effort: 'high' } } }] } : m))
+  assert.notEqual(catalogFingerprint(modelsA), catalogFingerprint(withVariants), 'adding a variant to a model changes it')
+  const twoVariants = modelsA.map((m, i) => (i === 1 ? { ...m, variants: [{ id: 'low' }, { id: 'high' }] } : m))
+  assert.notEqual(catalogFingerprint(withVariants), catalogFingerprint(twoVariants), 'a variant list change changes it')
+  const otherDefault = modelsA.map((m, i) => (i === 1 ? { ...m, variants: [{ id: 'high' }], experimental: { defaultVariant: 'low' } } : m))
+  const thisDefault = modelsA.map((m, i) => (i === 1 ? { ...m, variants: [{ id: 'high' }], experimental: { defaultVariant: 'high' } } : m))
+  assert.notEqual(catalogFingerprint(otherDefault), catalogFingerprint(thisDefault), 'the default variant changes it')
+  assert.equal(
+    catalogFingerprint(modelsA),
+    catalogFingerprint(modelsA.map((m) => ({ ...m, variants: ['a', 'b'] }))),
+    'non-object variant entries are still ignored',
+  )
+})
+
 // --- worker integration harness ---
 
 async function waitFor(check, deadlineMs = 3000) {

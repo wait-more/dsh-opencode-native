@@ -1,6 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { resolveOpenCodeModel, runOpenCodeOriginalTurn } from '../../src/opencode/execution.js'
+import { seedVariantCatalog } from '../../src/opencode/model-variants.js'
 
 const response = (body) => ({ ok: true, status: 200, async text() { return JSON.stringify(body) } })
 
@@ -153,4 +157,78 @@ test('provider quota failure is shown as a normal assistant notice, not an ACP p
     assert.match(visible, /\/connect/)
     assert.doesNotMatch(visible, /ACP_PROMPT_FAILED/)
   } finally { clearInterval(timer) }
+})
+
+test('resolveOpenCodeModel carries only catalog-declared effort variants', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-exec-effort-'))
+  const coldDir = await mkdtemp(join(tmpdir(), 'oc-native-exec-cold-'))
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true })
+    await rm(coldDir, { recursive: true, force: true })
+  })
+  const env = { DSH_HOME: dir }
+  await seedVariantCatalog([
+    { providerID: 'opencode', id: 'mimo', variants: [{ id: 'low' }, { id: 'high' }] },
+    { providerID: 'opencode', id: 'mimo2', variants: [{ id: 'high' }] },
+  ], { env, persist: false })
+  const current = { providerID: 'opencode', id: 'mimo', variant: 'high' }
+  assert.deepEqual(
+    resolveOpenCodeModel('opencode/mimo', current, 'low', env),
+    { providerID: 'opencode', id: 'mimo', variant: 'low' },
+    'a declared different effort updates the session',
+  )
+  assert.equal(resolveOpenCodeModel('opencode/mimo', current, 'high', env), null, 'the same effort changes nothing')
+  assert.equal(resolveOpenCodeModel('opencode/mimo', current, 'bogus', env), null, 'an undeclared effort never touches the session')
+  assert.equal(resolveOpenCodeModel('opencode/mimo', current), null, 'no effort: unchanged behavior')
+  assert.deepEqual(
+    resolveOpenCodeModel('opencode/mimo2', current, 'high', env),
+    { providerID: 'opencode', id: 'mimo2', variant: 'high' },
+    'a model switch carries the declared effort',
+  )
+  assert.deepEqual(
+    resolveOpenCodeModel('opencode/other', current, 'high', env),
+    { providerID: 'opencode', id: 'other' },
+    'an unknown model gets no variant',
+  )
+  assert.equal(
+    resolveOpenCodeModel('opencode/mimo', current, 'high', { DSH_HOME: coldDir }),
+    null,
+    'a cold catalog never forwards an effort on the same model',
+  )
+  assert.deepEqual(
+    resolveOpenCodeModel('opencode/mimo2', current, 'high', { DSH_HOME: coldDir }),
+    { providerID: 'opencode', id: 'mimo2' },
+    'a cold catalog switches models without a variant',
+  )
+})
+
+test('original-server transport posts the declared effort variant with a same-model switch', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-native-exec-xport-'))
+  t.after(async () => { await rm(dir, { recursive: true, force: true }) })
+  const env = { DSH_HOME: dir }
+  await seedVariantCatalog([{ providerID: 'opencode', id: 'mimo', variants: [{ id: 'low' }, { id: 'high' }] }], { env, persist: false })
+  const oldIdle = { id: 'oldIdle', type: 'idle', time: { created: 1 } }
+  const finalStep = { id: 'a2', type: 'assistant', time: { created: 103, completed: 104 }, finish: 'stop', content: [{ type: 'text', text: 'ok' }] }
+  const finished = { id: 'done', type: 'idle', time: { created: 105 }, outcome: 'succeeded' }
+  let messages = [oldIdle]
+  const calls = []
+  const fakeFetch = async (url, options = {}) => {
+    const path = new URL(url).pathname
+    calls.push({ method: options.method ?? 'GET', path, body: options.body ? JSON.parse(options.body) : null })
+    if (path.endsWith('/model')) return response(null)
+    if (path.endsWith('/message')) return response({ data: messages })
+    if (path.endsWith('/prompt')) return response({ data: { id: 'u1', type: 'user', time: { created: 100 }, text: 'go' } })
+    if (/\/api\/session\/ses_effort$/.test(path)) return response({ data: { id: 'ses_effort', model: { providerID: 'opencode', id: 'mimo', variant: 'high' } } })
+    throw new Error('unexpected ' + options.method + ' ' + path)
+  }
+  const resultPromise = runOpenCodeOriginalTurn({ ocSessionId: 'ses_effort', promptText: 'go', model: 'opencode/mimo', reasoningEffort: 'low', sink: () => {}, pollMs: 1 }, {
+    fetch: fakeFetch,
+    readService: async () => ({ url: 'http://127.0.0.1:1', password: 'p' }),
+    env,
+  })
+  await new Promise((resolve) => setTimeout(resolve, 8))
+  messages = [finished, finalStep, oldIdle]
+  const result = await resultPromise
+  assert.equal(result.outcome.stopReason, 'end_turn')
+  assert.deepEqual(calls.find((c) => c.path.endsWith('/model')).body, { model: { providerID: 'opencode', id: 'mimo', variant: 'low' } })
 })

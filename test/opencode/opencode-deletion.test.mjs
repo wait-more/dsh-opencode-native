@@ -27,6 +27,9 @@ test('SSE parser reads authoritative session.deleted payload across chunk bounda
 test('deletion is confirmed only on 404, never on transient errors or live session', async () => {
   assert.equal((await confirmOpenCodeDeleted({ async getSession() { throw Object.assign(new Error('x'), { status: 404 }) } }, 'ses_x')).confirmed, true)
   assert.equal((await confirmOpenCodeDeleted({ async getSession() { return { id: 'ses_x' } } }, 'ses_x')).confirmed, false)
+  const alive = await confirmOpenCodeDeleted({ async getSession() { return { id: 'ses_x', model: { id: 'm', providerID: 'p', variant: 'high' } } } }, 'ses_x')
+  assert.equal(alive.confirmed, false)
+  assert.deepEqual(alive.session, { id: 'ses_x', model: { id: 'm', providerID: 'p', variant: 'high' } }, 'the fetched session rides along for backfill callers')
   const transient = await confirmOpenCodeDeleted({ async getSession() { throw Object.assign(new Error('x'), { status: 503 }) } }, 'ses_x')
   assert.equal(transient.confirmed, false)
   assert.ok(transient.error)

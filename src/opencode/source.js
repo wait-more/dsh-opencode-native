@@ -149,8 +149,12 @@ export function createOpenCodeClient(service, options = {}) {
     if (!model || typeof model.providerID !== 'string' || typeof model.id !== 'string') {
       throw new Error('setSessionModel requires a model with { providerID, id }')
     }
+    // The variant rides along when present: a POST without it makes OpenCode
+    // reset the session variant to "default", which would silently undo a
+    // DSH-side effort selection on the next echo convergence.
+    const variant = typeof model.variant === 'string' && model.variant.length > 0 ? model.variant : null
     await requestJson('POST', `/api/session/${encodeURIComponent(id)}/model`, {
-      body: { model: { providerID: model.providerID, id: model.id } },
+      body: { model: { providerID: model.providerID, id: model.id, ...(variant === null ? {} : { variant }) } },
       signal,
       allowEmpty: true,
     })

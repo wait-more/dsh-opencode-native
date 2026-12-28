@@ -12,6 +12,7 @@ import { newMessagesAfterCursor } from './mirror.js'
 import { openCodeFailureText } from './failure.js'
 import { traceImport } from './trace.js'
 import { streamOpenCodeEvents } from './events.js'
+import { variantEffortForKey } from './model-variants.js'
 
 const LIVE_EVENT_TYPES = [
   'session.step.started', 'session.step.first-token', 'session.step.ended',
@@ -45,20 +46,51 @@ function makeRequester(service, fetchImpl) {
   }
 }
 
-/** Return the OpenCode provider/id for a DSH model value, or null when unchanged. */
-export function resolveOpenCodeModel(requested, current = {}) {
+/**
+ * Return the OpenCode model reference for a DSH model value, or null when the
+ * session already runs exactly that. A reasoning effort rides along only when
+ * the shared variant catalog positively declares it for the exact model key —
+ * OpenCode accepts arbitrary variant strings without checking, so an
+ * unvalidated effort must never be forwarded. Without a validated effort the
+ * behavior is exactly the model-only switch it always was.
+ */
+export function resolveOpenCodeModel(requested, current = {}, reasoningEffort = null, env = process.env) {
   const value = typeof requested === 'string' ? requested.trim() : ''
   if (!value || value === 'default') return null
   const currentProvider = typeof current.providerID === 'string' && current.providerID ? current.providerID : 'opencode'
   const currentId = typeof current.id === 'string' ? current.id : ''
-  if (value === currentId || value === `${currentProvider}/${currentId}`) return null
-  if (currentId && value.startsWith(currentProvider + '/') && value.slice(currentProvider.length + 1) === currentId) return null
-  if (value.startsWith(currentProvider + '/')) return { providerID: currentProvider, id: value.slice(currentProvider.length + 1) }
-  const slash = value.indexOf('/')
-  // OpenCode catalog values are "<provider>/<model-id>"; only the first slash
-  // separates provider. OpenRouter model ids may contain further slashes.
-  if (slash > 0) return { providerID: value.slice(0, slash), id: value.slice(slash + 1) }
-  return { providerID: currentProvider, id: value }
+  const sameModel = value === currentId
+    || value === `${currentProvider}/${currentId}`
+    || (currentId !== '' && value.startsWith(currentProvider + '/') && value.slice(currentProvider.length + 1) === currentId)
+  let providerID
+  let id
+  if (sameModel) {
+    providerID = currentProvider
+    id = currentId
+  } else if (value.startsWith(currentProvider + '/')) {
+    providerID = currentProvider
+    id = value.slice(currentProvider.length + 1)
+  } else {
+    const slash = value.indexOf('/')
+    // OpenCode catalog values are "<provider>/<model-id>"; only the first slash
+    // separates provider. OpenRouter model ids may contain further slashes.
+    if (slash > 0) {
+      providerID = value.slice(0, slash)
+      id = value.slice(slash + 1)
+    } else {
+      providerID = currentProvider
+      id = value
+    }
+  }
+  const variant = variantEffortForKey(`${providerID}/${id}`, reasoningEffort, env)
+  if (sameModel) {
+    const currentVariant = typeof current.variant === 'string' ? current.variant.trim() : ''
+    // Same model: act only when a declared effort differs from the session's
+    // current variant; otherwise there is nothing to change.
+    if (variant === null || variant === currentVariant) return null
+    return { providerID, id, variant }
+  }
+  return variant === null ? { providerID, id } : { providerID, id, variant }
 }
 
 function partText(part) {
@@ -79,7 +111,7 @@ function toolStatus(value) {
  * Submit one prompt to the original service and translate its live message
  * snapshots into the ACP update shapes consumed by the DSH stream adapter.
  */
-export async function runOpenCodeOriginalTurn({ ocSessionId, promptText, model, signal, sink, pollMs = 450, maxWaitMs = 60 * 60 * 1000 }, deps = {}) {
+export async function runOpenCodeOriginalTurn({ ocSessionId, promptText, model, reasoningEffort = null, signal, sink, pollMs = 450, maxWaitMs = 60 * 60 * 1000 }, deps = {}) {
   if (!ocSessionId || !promptText) throw new Error('OpenCode transport requires ocSessionId and promptText')
   const fetchImpl = deps.fetch ?? globalThis.fetch
   const service = await (deps.readService ?? readOpenCodeService)()
@@ -88,7 +120,7 @@ export async function runOpenCodeOriginalTurn({ ocSessionId, promptText, model, 
 
   const currentBody = await request(`/api/session/${encoded}`, { signal })
   const currentSession = currentBody?.data ?? {}
-  const nextModel = resolveOpenCodeModel(model, currentSession.model)
+  const nextModel = resolveOpenCodeModel(model, currentSession.model, reasoningEffort, deps.env)
   if (nextModel) {
     await request(`/api/session/${encoded}/model`, { method: 'POST', body: { model: nextModel }, signal })
   }

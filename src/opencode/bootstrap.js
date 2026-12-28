@@ -13,6 +13,7 @@ import { openCodeDisplayTitle } from './label.js'
 import { materializeNativeSession } from './native-materialize.js'
 import { withSessionMapLock } from './map-lock.js'
 import { traceImport } from './trace.js'
+import { variantEffortForKey } from './model-variants.js'
 import { loadConfig, saveConfig, normalizeAgent, loadSessionRecords, saveSessionRecords, writeJsonFile, configPath, sessionStorePath } from '../acp/store.js'
 
 export const OPEN_CODE_AGENT_ID = 'opencode'
@@ -71,10 +72,12 @@ async function ensureOpenCodeTitleMarker(ctx, mapping, summary, logger) {
     opened = true
   }
   try {
-    // OpenCode variants belong to OpenCode. Earlier builds copied variant
-    // "max" into DSH reasoningEffort, which acp-opencode never advertised.
-    // Append a fresh selection for the same route/model without that field so
-    // the native projection replaces the invalid pending selection.
+    // A reasoningEffort on the selection is kept only when the model's variant
+    // catalog positively declares it — an undeclared effort (e.g. the "max"
+    // that earlier builds copied from OpenCode variants) would be rejected by
+    // DSH's call validation, so it is stripped by appending a fresh selection
+    // for the same route/model. Declared efforts now survive: the picker
+    // advertises OpenCode variants as effort options.
     let latestSelection = null
     const snapshotEvents = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : []
     for (const event of snapshotEvents) if (event && event.type === 'model/selection') latestSelection = event.data
@@ -82,18 +85,23 @@ async function ensureOpenCodeTitleMarker(ctx, mapping, summary, logger) {
       ? `${summary.model.providerID || 'opencode'}/${summary.model.id}`
       : null
     if (latestSelection && canonicalModel) {
+      const latestEffort = typeof latestSelection.reasoningEffort === 'string' && latestSelection.reasoningEffort.length > 0
+        ? latestSelection.reasoningEffort
+        : null
+      const effortDeclared = latestEffort !== null && variantEffortForKey(canonicalModel, latestEffort) !== null
       const needsFix =
         latestSelection.provider !== OPEN_CODE_PROVIDER ||
         latestSelection.model !== canonicalModel ||
-        Object.prototype.hasOwnProperty.call(latestSelection, 'reasoningEffort')
+        (latestEffort !== null && !effortDeclared)
       if (needsFix) {
         session.append('model/selection', { provider: OPEN_CODE_PROVIDER, model: canonicalModel })
         await ctx.sessions.flush(session)
-        logger.info?.(`[opencode-native] normalized DSH model selection for ${mapping.openCodeSessionId} to ${canonicalModel}; OpenCode keeps its own variant`)
+        logger.info?.(`[opencode-native] normalized DSH model selection for ${mapping.openCodeSessionId} to ${canonicalModel}${latestEffort !== null && !effortDeclared ? `; dropped undeclared effort ${latestEffort}` : ''}`)
       }
       // Record the agreement so the mirror's model sync starts from the
       // projection's current value instead of appending a redundant selection.
       mapping.mirrorModel = canonicalModel
+      mapping.mirrorEffort = needsFix ? null : latestEffort
     }
     const snapshot = titles.get(session)
     const current = typeof snapshot === 'string' ? snapshot : (snapshot && typeof snapshot.title === 'string' ? snapshot.title : '')

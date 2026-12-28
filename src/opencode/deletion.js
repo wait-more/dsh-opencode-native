@@ -12,11 +12,14 @@ import { join, resolve, sep } from 'node:path'
 import { loadConfig, loadSessionRecords, saveConfig, saveSessionRecords } from '../acp/store.js'
 import { dataDir, loadSessionMap, saveSessionMap } from './session-map.js'
 
-/** A source session is deleted only on an explicit 404 from GET /session/{id}. */
+/** A source session is deleted only on an explicit 404 from GET /session/{id}.
+ * On success the fetched session is returned alongside, so a caller that
+ * already holds the object (the reconcile loop) can reuse it — e.g. to
+ * converge a stale model projection — without a second HTTP round trip. */
 export async function confirmOpenCodeDeleted(client, openCodeSessionId) {
   try {
     const session = await client.getSession(openCodeSessionId)
-    return { confirmed: false, ...(session === null ? { reason: 'empty-response' } : {}) }
+    return { confirmed: false, ...(session === null ? { reason: 'empty-response' } : { session }) }
   } catch (error) {
     if (error && (error.status === 404 || error.name === 'OpenCodeHttpError' && error.status === 404)) return { confirmed: true }
     return { confirmed: false, error }

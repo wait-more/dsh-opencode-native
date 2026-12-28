@@ -29,6 +29,7 @@ import { createAcpManager } from './acp/manager.js';
 import { bootstrapOpenCodeNative, ensureOpenCodeAgent, republishActiveSessions, OPEN_CODE_PROVIDER, OPEN_CODE_AGENT_ID } from './opencode/bootstrap.js';
 import { readOpenCodeService, createOpenCodeClient } from './opencode/source.js';
 import { createMirrorWorker, republishNativeRow } from './opencode/mirror-worker.js';
+import { seedVariantCatalog } from './opencode/model-variants.js';
 import { createCatalogCleanup } from './opencode/catalog-cleanup.js';
 import { loadSessionMap, saveSessionMap } from './opencode/session-map.js';
 import { setNewSessionIntent } from './opencode/new-session.js';
@@ -325,6 +326,15 @@ export function apply(ctx) {
         });
       },
     });
+    // Warm the shared variant catalog early so effort declarations (picker)
+    // and the sync validation gates are ready before the first materialization;
+    // the catalog watcher re-seeds on every catalog change afterwards.
+    void (async () => {
+      try {
+        const models = await client.getModels();
+        await seedVariantCatalog(models, { env: process.env, logger: ctx.logger ?? console });
+      } catch { /* the catalog watcher and resolveModel refresh lazily */ }
+    })();
     importQueue = createImportQueue({
       initial: [...discovered.restore, ...discovered.pending],
       logger: ctx.logger ?? console,

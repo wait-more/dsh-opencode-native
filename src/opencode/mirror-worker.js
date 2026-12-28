@@ -15,6 +15,7 @@ import { isClaimedNewSession } from './new-session.js'
 import { appendSubagentCatalogEntries, importOpenCodeSubagent } from './subagents.js'
 import { withSessionMapLock } from './map-lock.js'
 import { traceImport } from './trace.js'
+import { seedVariantCatalog, variantEffortForKey } from './model-variants.js'
 import { openMirrorJournal, MirrorJournalBusyError, MirrorJournalReadError, MirrorJournalUnresolvedError } from './mirror-journal.js'
 import { isAtomicWriteError } from '../util/atomic-json.js'
 
@@ -313,14 +314,21 @@ export function openCodeModelToDshValue(model) {
 
 /** Inverse of openCodeModelToDshValue, restricted to the acp-opencode route.
  * Splits on the FIRST slash: 'openrouter/openrouter/free' -> providerID
- * 'openrouter', id 'openrouter/free' (OpenCode's own double-prefix quirk). */
-export function dshSelectionToOpenCodeModel(selection) {
+ * 'openrouter', id 'openrouter/free' (OpenCode's own double-prefix quirk).
+ * A reasoningEffort on the selection rides along as `variant` only when the
+ * shared catalog positively declares it for the exact model; otherwise the
+ * switch stays model-only (today's behavior). */
+export function dshSelectionToOpenCodeModel(selection, env = process.env) {
   if (!selection || typeof selection !== 'object') return null
   if (selection.provider !== OPEN_CODE_PROVIDER) return null
   const model = typeof selection.model === 'string' ? selection.model : ''
   const slash = model.indexOf('/')
   if (slash <= 0 || slash === model.length - 1) return null
-  return { providerID: model.slice(0, slash), id: model.slice(slash + 1) }
+  const providerID = model.slice(0, slash)
+  const id = model.slice(slash + 1)
+  const effort = typeof selection.reasoningEffort === 'string' ? selection.reasoningEffort.trim() : ''
+  const variant = effort !== '' ? variantEffortForKey(`${providerID}/${id}`, effort, env) : null
+  return variant === null ? { providerID, id } : { providerID, id, variant }
 }
 
 /** Latest authoritative OpenCode model in a batch of mirrored messages:
@@ -348,7 +356,8 @@ const CATALOG_HINT_EVENT_TYPES = new Set(['config.updated', 'model.updated', 'pr
 
 /** Stable fingerprint of the OpenCode model catalog: sorted per-model identity
  * and availability fields. Volatile metadata (cost, limits, settings, headers)
- * is excluded — a change there is not a catalog change for the picker. */
+ * is excluded — a change there is not a catalog change for the picker. Variant
+ * ids ARE picker-relevant (they drive the effort selector), so they count. */
 export function catalogFingerprint(models) {
   if (!Array.isArray(models)) return ''
   const entries = []
@@ -361,7 +370,13 @@ export function catalogFingerprint(models) {
     const type = typeof model.type === 'string' ? model.type : ''
     const enabled = model.enabled === true ? '1' : '0'
     const status = typeof model.status === 'string' ? model.status : ''
-    entries.push(`${providerID}/${id}\u0000${name}\u0000${type}\u0000${enabled}\u0000${status}`)
+    const variants = Array.isArray(model.variants)
+      ? model.variants.map((v) => (v && typeof v === 'object' && typeof v.id === 'string' ? v.id : '')).filter(Boolean).sort().join(',')
+      : ''
+    const defaultVariant = model.experimental && typeof model.experimental === 'object' && typeof model.experimental.defaultVariant === 'string'
+      ? model.experimental.defaultVariant
+      : ''
+    entries.push(`${providerID}/${id}\u0000${name}\u0000${type}\u0000${enabled}\u0000${status}\u0000${variants}\u0000${defaultVariant}`)
   }
   entries.sort()
   return entries.join('\u0001')
@@ -712,25 +727,29 @@ export function createMirrorWorker({
 
   /**
    * Project an OpenCode model switch into the DSH session's model/selection
-   * event so the DSH selector follows the OpenCode side in real time.
-   * `mapping.mirrorModel` records the value both sides last agreed on; a
-   * legacy mapping without the field seeds from the projection's current
-   * selection instead of appending blindly. The append goes through
-   * withWritableNativeSession (live handle, or an offline cold write that
-   * never enters the store) and deliberately bypasses the journal: a model
-   * append is idempotent in the projection fold and must never be able to
-   * block message mirroring.
+   * event so the DSH selector follows the OpenCode side in real time. A
+   * declared variant rides along as reasoningEffort — validated against the
+   * shared catalog, because an effort the model does not declare would be
+   * rejected by DSH's call validation. `mapping.mirrorModel`/`mirrorEffort`
+   * record the pair both sides last agreed on; a legacy mapping without
+   * mirrorEffort seeds from the projection's current selection instead of
+   * appending blindly. The append goes through withWritableNativeSession
+   * (live handle, or an offline cold write that never enters the store) and
+   * deliberately bypasses the journal: a model append is idempotent in the
+   * projection fold and must never be able to block message mirroring.
    */
   async function syncModelProjection(ocId, mapping, state, ocModel, source) {
     const dshValue = openCodeModelToDshValue(ocModel)
     if (!dshValue || !mapping || mapping.status !== 'active' || mapping.mirrorHidden) return false
     const dshId = mapping.dshSessionId
     if (!dshId) return false
-    if (mapping.mirrorModel === dshValue) return false
+    const rawVariant = ocModel && typeof ocModel === 'object' && typeof ocModel.variant === 'string' ? ocModel.variant.trim() : ''
+    const effort = rawVariant !== '' && variantEffortForKey(dshValue, rawVariant, env) !== null ? rawVariant : null
+    if (mapping.mirrorModel === dshValue && (mapping.mirrorEffort ?? null) === effort) return false
     // Record the write intent BEFORE appending: a live-session append fires
     // session/event synchronously, and the push-back listener must not treat
     // the mirror's own write as a fresh DSH selection.
-    recentMirrorWrites.set(dshId, { model: dshValue, at: Date.now() })
+    recentMirrorWrites.set(dshId, { model: dshValue, effort, at: Date.now() })
     let appended = false
     try {
       await withWritableNativeSession(ctx, dshId, async (session) => {
@@ -740,22 +759,30 @@ export function createMirrorWorker({
           const events = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : []
           let latest = null
           for (const event of events) if (event && event.type === 'model/selection' && event.data) latest = event.data
-          if (latest && latest.provider === OPEN_CODE_PROVIDER && latest.model === dshValue) return
+          if (latest && latest.provider === OPEN_CODE_PROVIDER && latest.model === dshValue) {
+            const latestEffort = typeof latest.reasoningEffort === 'string' && latest.reasoningEffort.length > 0 ? latest.reasoningEffort : null
+            if (latestEffort === effort) return
+          }
         }
-        session.append('model/selection', { provider: OPEN_CODE_PROVIDER, model: dshValue })
+        session.append('model/selection', {
+          provider: OPEN_CODE_PROVIDER,
+          model: dshValue,
+          ...(effort === null ? {} : { reasoningEffort: effort }),
+        })
         await flushNativeWrite(ctx, session)
         appended = true
       }, liveSessions)
     } catch (error) {
       recentMirrorWrites.delete(dshId)
       logger.warn?.(`[opencode-native] model projection sync failed for ${ocId}: ${error instanceof Error ? error.message : String(error)}`)
-      traceImport(env, 'mirror.model-sync-failed', { ocId, dshId, model: dshValue, error: error instanceof Error ? error.message : String(error) })
+      traceImport(env, 'mirror.model-sync-failed', { ocId, dshId, model: dshValue, effort, error: error instanceof Error ? error.message : String(error) })
       return false
     }
     mapping.mirrorModel = dshValue
+    mapping.mirrorEffort = effort
     if (state) state.dirty = true
-    traceImport(env, appended ? 'mirror.model-synced' : 'mirror.model-seeded', { ocId, dshId, model: dshValue, source })
-    if (appended) logger.info?.(`[opencode-native] synced model selection ${ocId} -> ${dshValue}`)
+    traceImport(env, appended ? 'mirror.model-synced' : 'mirror.model-seeded', { ocId, dshId, model: dshValue, effort, source })
+    if (appended) logger.info?.(`[opencode-native] synced model selection ${ocId} -> ${dshValue}${effort === null ? '' : ` (${effort})`}`)
     return appended
   }
 
@@ -791,10 +818,12 @@ export function createMirrorWorker({
   /**
    * Observe DSH-side model selections on live sessions and push them to
    * OpenCode, so the OpenCode side follows the DSH selector in real time.
-   * The mirror's own projection writes are suppressed via recentMirrorWrites.
-   * A failed push only logs: the prompt-time resolveOpenCodeModel path still
-   * carries the DSH selection to OpenCode, so this accelerates agreement, it
-   * is never the single point where it happens.
+   * The mirror's own projection writes are suppressed via recentMirrorWrites
+   * — suppression matches model AND effort, so a user effort change on the
+   * same model is never swallowed by an older same-model echo. A failed push
+   * only logs: the prompt-time resolveOpenCodeModel path still carries the
+   * DSH selection to OpenCode, so this accelerates agreement, it is never
+   * the single point where it happens.
    */
   function onNativeSessionEvent(session, event) {
     if (disposed || !session || !event || event.type !== 'model/selection') return
@@ -802,9 +831,10 @@ export function createMirrorWorker({
     if (!dshId) return
     const data = event.data
     if (!data || typeof data !== 'object' || typeof data.provider !== 'string' || typeof data.model !== 'string') return
+    const effort = typeof data.reasoningEffort === 'string' && data.reasoningEffort.length > 0 ? data.reasoningEffort : null
     const echo = recentMirrorWrites.get(dshId)
-    if (echo && echo.model === data.model && Date.now() - echo.at < MIRROR_MODEL_WRITE_TTL_MS) return
-    pendingModelPushes.set(dshId, { provider: data.provider, model: data.model, at: Date.now() })
+    if (echo && echo.model === data.model && (echo.effort ?? null) === effort && Date.now() - echo.at < MIRROR_MODEL_WRITE_TTL_MS) return
+    pendingModelPushes.set(dshId, { provider: data.provider, model: data.model, effort, at: Date.now() })
     void processPendingModelPushes()
   }
 
@@ -833,17 +863,23 @@ export function createMirrorWorker({
             if (candidate && candidate.dshSessionId === dshId) { mapping = candidate; break }
           }
           if (!mapping || mapping.status !== 'active' || mapping.mirrorHidden) continue
-          if (mapping.mirrorModel === pending.model) continue
-          const ocModel = dshSelectionToOpenCodeModel(pending)
+          const pendingEffort = pending.effort && variantEffortForKey(pending.model, pending.effort, env) !== null ? pending.effort : null
+          if (mapping.mirrorModel === pending.model && (mapping.mirrorEffort ?? null) === pendingEffort) continue
+          const ocModel = dshSelectionToOpenCodeModel({
+            provider: pending.provider,
+            model: pending.model,
+            ...(pendingEffort === null ? {} : { reasoningEffort: pendingEffort }),
+          }, env)
           if (!ocModel || typeof client.setSessionModel !== 'function') continue
           try {
             await client.setSessionModel(mapping.openCodeSessionId, ocModel)
             mapping.mirrorModel = pending.model
+            mapping.mirrorEffort = pendingEffort
             dirty = true
-            traceImport(env, 'mirror.model-pushed', { ocId: mapping.openCodeSessionId, dshId, model: pending.model })
-            logger.info?.(`[opencode-native] pushed DSH model selection ${pending.model} to OpenCode ${mapping.openCodeSessionId}`)
+            traceImport(env, 'mirror.model-pushed', { ocId: mapping.openCodeSessionId, dshId, model: pending.model, effort: pendingEffort })
+            logger.info?.(`[opencode-native] pushed DSH model selection ${pending.model}${pendingEffort === null ? '' : ` (${pendingEffort})`} to OpenCode ${mapping.openCodeSessionId}`)
           } catch (error) {
-            traceImport(env, 'mirror.model-push-failed', { ocId: mapping.openCodeSessionId, dshId, model: pending.model, error: error instanceof Error ? error.message : String(error) })
+            traceImport(env, 'mirror.model-push-failed', { ocId: mapping.openCodeSessionId, dshId, model: pending.model, effort: pendingEffort, error: error instanceof Error ? error.message : String(error) })
             logger.warn?.(`[opencode-native] model push to OpenCode failed for ${mapping.openCodeSessionId}: ${error instanceof Error ? error.message : String(error)}`)
           }
         }
@@ -874,6 +910,18 @@ export function createMirrorWorker({
       catalogCheckFailed = false
       const fingerprint = catalogFingerprint(models)
       if (!fingerprint) return
+      // Feed the shared variant catalog whenever the catalog moved (variant
+      // ids are part of the fingerprint): the effort selector in resolveModel
+      // and both sync validation gates read it.
+      if (fingerprint !== lastCatalogFingerprint) {
+        try { await seedVariantCatalog(models, { env, logger }) } catch { /* additive metadata; the watcher keeps running */ }
+        // Effort validation just became (more) accurate: converge existing
+        // session projections through the reconcile pass now instead of
+        // waiting out the reconcile timer. The backfill no-ops for sessions
+        // already in agreement, so an unchanged catalog costs one cheap tick.
+        reconcileRequested = true
+        requestTick()
+      }
       if (lastCatalogFingerprint === null) {
         lastCatalogFingerprint = fingerprint
         traceImport(env, 'catalog.baseline', { models: models.length })
@@ -1970,17 +2018,27 @@ export function createMirrorWorker({
             logger.warn?.(`[opencode-native] session discovery reconciliation deferred: ${error instanceof Error ? error.message : String(error)}`)
           }
         }
+        const modelBackfillState = { map, dirty: false }
         for (const [ocId, mapping] of [...map]) {
           if (!mapping || mapping.mirrorHidden || (mapping.status !== 'active' && mapping.status !== 'pending')) continue
           try {
             const check = await confirmOpenCodeDeleted(client, ocId)
             if (check.confirmed) { await removeMirroredSession(map, ocId, mapping); dirty = true }
             else if (check.error) logger.warn?.(`[opencode-native] deletion reconciliation deferred for ${ocId}: ${check.error instanceof Error ? check.error.message : String(check.error)}`)
+            else if (mapping.status === 'active' && check.session && typeof check.session.model === 'object' && check.session.model !== null) {
+              // Backfill: sessions that existed before their last model event
+              // (or before the effort feature) never saw a model/selection for
+              // their current variant. The deletion probe already holds the
+              // session object; converge the projection at zero extra HTTP
+              // cost. syncModelProjection no-ops while model AND effort agree.
+              await syncModelProjection(ocId, mapping, modelBackfillState, check.session.model, 'reconcile')
+            }
           } catch (error) {
             if (isJournalBlocking(error) || isAtomicWriteError(error)) throw error
             logger.warn?.(`[opencode-native] deletion cleanup ${ocId} failed: ${error instanceof Error ? error.message : String(error)}`)
           }
         }
+        if (modelBackfillState.dirty) dirty = true
       }
       for (const ocId of [...pendingDeletions]) {
         const mapping = map.get(ocId)
